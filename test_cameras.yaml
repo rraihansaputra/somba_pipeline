@@ -1,0 +1,10 @@
+# Test configuration for Step 6 verification
+# Using a test RTSP stream (will be replaced with actual camera in production)
+
+edge_id: edge-test-step6
+cameras:
+  - camera_uuid: cam-test-1
+    name: Test Camera 1
+    rtsp: rtsp://wowzaec2demo.streamlock.net/vod/mp4:BigBuckBunny_115k.mov
+    zones:
+      - test-zone
