@@ -3,7 +3,7 @@ version: "3.9"
 services:
   rabbitmq:
     image: rabbitmq:3.13-management
-    hostname: rabbitmq
+    hostname: "${SOMBA_AMQP_HOST:-rabbitmq}"
     restart: unless-stopped
     env_file:
       - .env.edge
@@ -20,8 +20,36 @@ services:
       retries: 5
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq-enabled-plugins.conf:/etc/rabbitmq/enabled_plugins:ro
     networks:
-      - somba-edge
+      somba-edge:
+        aliases:
+          - "${SOMBA_AMQP_HOST:-rabbitmq}"
+
+  cp_rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: "${CP_RABBITMQ_HOST:-cp-rabbitmq}"
+    restart: unless-stopped
+    env_file:
+      - .env.edge
+    ports:
+      - "${CP_RABBITMQ_PORT:-5673}:5672"
+      - "${CP_RABBITMQ_MANAGEMENT_PORT:-25672}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: "${CP_RABBITMQ_MANAGEMENT_USER:-guest}"
+      RABBITMQ_DEFAULT_PASS: "${CP_RABBITMQ_MANAGEMENT_PASSWORD:-guest}"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - cp-rabbitmq-data:/var/lib/rabbitmq
+      - ./rabbitmq-enabled-plugins.conf:/etc/rabbitmq/enabled_plugins:ro
+    networks:
+      somba-edge:
+        aliases:
+          - "${CP_RABBITMQ_HOST:-cp-rabbitmq}"
 
   rabbitmq-init:
     build:
@@ -29,23 +57,49 @@ services:
     depends_on:
       rabbitmq:
         condition: service_healthy
+      cp_rabbitmq-init:
+        condition: service_completed_successfully
     env_file:
       - .env.edge
     environment:
-      RABBITMQ_MANAGEMENT_URL: "http://rabbitmq:15672"
+      RABBITMQ_MANAGEMENT_URL: "http://${SOMBA_AMQP_HOST:-rabbitmq}:15672"
       RABBITMQ_MANAGEMENT_USER: "${RABBITMQ_MANAGEMENT_USER:-guest}"
       RABBITMQ_MANAGEMENT_PASSWORD: "${RABBITMQ_MANAGEMENT_PASSWORD:-guest}"
-      SOMBA_AMQP_HOST: rabbitmq
-      SOMBA_AMQP_PORT: "5672"
+      SOMBA_AMQP_HOST: "${SOMBA_AMQP_HOST:-rabbitmq}"
+      SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT:-5672}"
       SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST:-somba_v1}"
       SOMBA_AMQP_USERNAME: "${SOMBA_AMQP_USERNAME:-somba}"
       SOMBA_AMQP_PASSWORD: "${SOMBA_AMQP_PASSWORD:-somba}"
       SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS:-false}"
       STATUS_EXCHANGE: "somba.events.status"
       INFERENCE_EXCHANGE: "somba.events.inference"
-      SOMBA_SHOVEL_ENABLE_STATUS: "${SOMBA_SHOVEL_ENABLE_STATUS:-false}"
-      SOMBA_SHOVEL_ENABLE_INFERENCE: "${SOMBA_SHOVEL_ENABLE_INFERENCE:-false}"
-      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI:-}"
+    networks:
+      - somba-edge
+    restart: on-failure
+
+  cp_rabbitmq-init:
+    build:
+      context: ./rabbitmq-init
+    depends_on:
+      cp_rabbitmq:
+        condition: service_healthy
+    env_file:
+      - .env.edge
+    environment:
+      RABBITMQ_MANAGEMENT_URL: "http://${CP_RABBITMQ_HOST:-cp-rabbitmq}:15672"
+      RABBITMQ_MANAGEMENT_USER: "${CP_RABBITMQ_MANAGEMENT_USER:-guest}"
+      RABBITMQ_MANAGEMENT_PASSWORD: "${CP_RABBITMQ_MANAGEMENT_PASSWORD:-guest}"
+      SOMBA_AMQP_HOST: "${CP_RABBITMQ_HOST:-cp-rabbitmq}"
+      SOMBA_AMQP_PORT: "5672"
+      SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST:-somba_v1}"
+      SOMBA_AMQP_USERNAME: "${CP_SOMBA_AMQP_USERNAME:-cp_somba}"
+      SOMBA_AMQP_PASSWORD: "${CP_SOMBA_AMQP_PASSWORD:-somba}"
+      SOMBA_AMQP_TLS: "false"
+      STATUS_EXCHANGE: "somba.events.status"
+      INFERENCE_EXCHANGE: "somba.events.inference"
+      SOMBA_SHOVEL_ENABLE_STATUS: "false"
+      SOMBA_SHOVEL_ENABLE_INFERENCE: "false"
+      SOMBA_SHOVEL_CP_URI: ""
       SOMBA_SHOVEL_RECONNECT_MS: "${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
     networks:
       - somba-edge
@@ -59,8 +113,8 @@ services:
     env_file:
       - .env.edge
     environment:
-      SOMBA_AMQP_HOST: rabbitmq
-      SOMBA_AMQP_PORT: "5672"
+      SOMBA_AMQP_HOST: "${SOMBA_AMQP_HOST:-rabbitmq}"
+      SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT:-5672}"
       SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
     volumes:
       - "${SOMBA_CAMERAS_FILE:-../examples/cameras.yaml}:/etc/somba/cameras.yaml:ro"
@@ -84,7 +138,7 @@ services:
       GATEWAYD_PORT: "${EDGE_GATEWAY_PORT:-7010}"
       EDGE_WORKER_METRICS_URL: "http://somba_worker:${SOMBA_METRICS_PORT:-9108}/metrics"
       EDGE_WORKER_HEALTH_URL: "http://somba_worker:${SOMBA_METRICS_PORT:-9108}/healthz"
-      EDGE_RABBITMQ_UI_URL: "http://rabbitmq:15672"
+      EDGE_RABBITMQ_UI_URL: "http://${SOMBA_AMQP_HOST:-rabbitmq}:15672"
       SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
     depends_on:
       somba_worker:
@@ -100,6 +154,7 @@ services:
 
 volumes:
   rabbitmq-data:
+  cp-rabbitmq-data:
   somba-state:
   edge-gateway-state:
 

@@ -27,6 +27,8 @@ Services:
 - `rabbitmq-init` — bootstraps vhost/user/exchanges and optional shovels (fails fast if shovels enabled without `SOMBA_SHOVEL_CP_URI`).
 - `somba_worker` — edge worker; metrics and health at `http://localhost:${SOMBA_METRICS_PORT:-9108}`.
 - `edge_gateway` — diagnostics UI on `http://localhost:${EDGE_GATEWAY_PORT:-7010}`.
+- `cp_rabbitmq` — local stand-in for the Control Plane broker, management UI on `http://localhost:${CP_RABBITMQ_MANAGEMENT_PORT:-25672}`.
+- `cp_rabbitmq-init` — declares the vhost/user/exchanges on the CP broker so shovels can land successfully.
 
 Shovels are disabled by default. Set `SOMBA_SHOVEL_ENABLE_STATUS=true` or `SOMBA_SHOVEL_ENABLE_INFERENCE=true` **and** provide `SOMBA_SHOVEL_CP_URI` to forward events to the control plane.
 
@@ -35,3 +37,8 @@ Shovels are disabled by default. Set `SOMBA_SHOVEL_ENABLE_STATUS=true` or `SOMBA
 - Worker configuration report: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --dry-config`.
 - Smoke publish contract check: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --smoke-publish`.
 - Diagnostics dashboard: browse to `http://localhost:${EDGE_GATEWAY_PORT:-7010}` for camera status, health summaries, and quick links to the worker metrics and RabbitMQ UI.
+- RabbitMQ bootstrap verification: `docker compose -f docker-compose.edge.yml logs rabbitmq-init` should end with “RabbitMQ initialization complete.” and the management UI lists `somba.events.status` and `somba.events.inference` exchanges as durable topic exchanges.
+- Shovel forwarding check:
+  1. Ensure `.env.edge` has `SOMBA_SHOVEL_ENABLE_STATUS=true` and `SOMBA_SHOVEL_ENABLE_INFERENCE=true`. The example file points the shovels at the bundled `cp_rabbitmq`.
+  2. Run the smoke publish command above.
+  3. Visit the CP management UI (`http://localhost:${CP_RABBITMQ_MANAGEMENT_PORT:-25672}`) and confirm the exchanges show incoming publish rates. The Shovels page on the edge broker should list `somba.status` and `somba.inference` as “running”.
