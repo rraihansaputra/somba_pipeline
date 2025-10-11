@@ -60,6 +60,21 @@ rm deploy/.env.edge
 
 Successful output ends with `Smoke publish events validated successfully.` The script raises assertions if any payload deviates from the frozen contract.
 
+### 3. Observe metrics & health endpoints (`--smoke-publish --smoke-hold-seconds`)
+
+Step 4 introduces the Prometheus `/metrics` and JSON `/healthz` endpoints. The worker’s smoke mode now keeps these endpoints alive for a short window so you can demo them without wiring the full runtime:
+
+```bash
+uv run --env-file deploy/.env.edge.dev python -m somba_pipeline.worker \
+  --smoke-publish --smoke-hold-seconds 20
+
+# In another terminal while the worker is holding the port:
+curl http://localhost:9108/metrics
+curl http://localhost:9108/healthz | jq
+```
+
+Use `--smoke-hold-seconds 0` in automation (the verification script does this) to keep smoke runs fast.
+
 ### 3. Next Steps
 
 Steps 3–6 (compose stack, metrics/health, diagnostics UI, and live inference wiring) are documented in detail in `.ai/plans/somba_manual_deploy/specification.md`. Progress reports for each step live in `.ai/plans/somba_manual_deploy/step_X_report.md`.
@@ -67,6 +82,7 @@ Steps 3–6 (compose stack, metrics/health, diagnostics UI, and live inference w
 ## Additional Notes
 
 - The worker exposes `/metrics` and `/healthz` on `SOMBA_METRICS_PORT` once the full runtime is wired in Step 4.
+- The new `--smoke-hold-seconds` flag controls how long the smoke demo keeps metrics/health online; CI helpers pass `0` to avoid the extra wait.
 - Shovels default to disabled in the local compose stack; enabling them without `SOMBA_SHOVEL_CP_URI` causes the init job to fail fast (by design).
 - Refer to `docs/contracts/amqp.md` for any updates to the contract—tests and publishers must always import from `somba_pipeline.events.contracts` to avoid drift.
 

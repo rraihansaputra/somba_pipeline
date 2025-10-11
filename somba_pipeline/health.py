@@ -11,16 +11,19 @@ from .events import STATUS_STATES
 @dataclass(slots=True)
 class CameraHealth:
     state: str = "connecting"
-    reason: Optional[str] = None
+    reason: str = "initialising"
+    last_frame_ts: Optional[str] = None
+    fps_in: Optional[float] = None
+    fps_inferred: Optional[float] = None
 
 
 @dataclass(slots=True)
 class HealthReporter:
     edge_id: str
-    roboflow_ok: bool = True
-    roboflow_reason: str = "roboflow not yet verified"
-    amqp_ok: bool = True
-    amqp_reason: str = "amqp not yet verified"
+    roboflow_ok: bool = False
+    roboflow_reason: str = "roboflow runtime not initialised"
+    amqp_ok: bool = False
+    amqp_reason: str = "amqp not connected"
     cameras: Dict[str, CameraHealth] = field(default_factory=dict)
 
     def set_roboflow(self, ok: bool, reason: Optional[str] = None) -> None:
@@ -37,10 +40,29 @@ class HealthReporter:
         elif ok:
             self.amqp_reason = "amqp connected"
 
-    def set_camera_state(self, camera_uuid: str, state: str, reason: Optional[str] = None) -> None:
+    def set_camera_state(
+        self,
+        camera_uuid: str,
+        state: str,
+        *,
+        reason: Optional[str] = None,
+        last_frame_ts: Optional[str] = None,
+        fps_in: Optional[float] = None,
+        fps_inferred: Optional[float] = None,
+    ) -> None:
         if state not in STATUS_STATES:
             raise ValueError(f"Invalid camera state '{state}', expected one of {sorted(STATUS_STATES)}")
-        self.cameras[camera_uuid] = CameraHealth(state=state, reason=reason)
+        camera_health = self.cameras.get(camera_uuid, CameraHealth())
+        camera_health.state = state
+        if reason is not None:
+            camera_health.reason = reason
+        if last_frame_ts is not None:
+            camera_health.last_frame_ts = last_frame_ts
+        if fps_in is not None:
+            camera_health.fps_in = fps_in
+        if fps_inferred is not None:
+            camera_health.fps_inferred = fps_inferred
+        self.cameras[camera_uuid] = camera_health
 
     def snapshot(self) -> Dict[str, object]:
         reasons: List[str] = []
@@ -62,7 +84,13 @@ class HealthReporter:
                 "roboflow": {"ok": self.roboflow_ok, "reason": self.roboflow_reason},
                 "amqp": {"ok": self.amqp_ok, "reason": self.amqp_reason},
                 "cameras": {
-                    camera_uuid: {"state": health.state, "reason": health.reason}
+                    camera_uuid: {
+                        "state": health.state,
+                        "reason": health.reason,
+                        "last_frame_ts": health.last_frame_ts,
+                        "fps_in": health.fps_in,
+                        "fps_inferred": health.fps_inferred,
+                    }
                     for camera_uuid, health in self.cameras.items()
                 },
             },

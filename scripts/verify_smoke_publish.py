@@ -119,7 +119,14 @@ async def run_smoke_and_validate() -> None:
         await queue.bind(INFERENCE_EXCHANGE, "inference.#")
 
         env = os.environ.copy()
-        cmd = [sys.executable, "-m", "somba_pipeline.worker", "--smoke-publish"]
+        cmd = [
+            sys.executable,
+            "-m",
+            "somba_pipeline.worker",
+            "--smoke-publish",
+            "--smoke-hold-seconds",
+            "0",
+        ]
         try:
             subprocess.run(cmd, check=True, env=env)
         except subprocess.CalledProcessError as exc:

@@ -35,7 +35,8 @@ Shovels are disabled by default. Set `SOMBA_SHOVEL_ENABLE_STATUS=true` or `SOMBA
 ## Common Checks
 
 - Worker configuration report: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --dry-config`.
-- Smoke publish contract check: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --smoke-publish`.
+- Smoke publish contract check: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --smoke-publish --smoke-hold-seconds 0`.
+- Smoke publish with metrics/health demo: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --smoke-publish --smoke-hold-seconds 20` (curl the worker container on `${SOMBA_METRICS_PORT}` while it holds the port open).
 - Diagnostics dashboard: browse to `http://localhost:${EDGE_GATEWAY_PORT:-7010}` for camera status, health summaries, and quick links to the worker metrics and RabbitMQ UI.
 - RabbitMQ bootstrap verification: `docker compose -f docker-compose.edge.yml logs rabbitmq-init` should end with “RabbitMQ initialization complete.” and the management UI lists `somba.events.status` and `somba.events.inference` exchanges as durable topic exchanges.
 - Shovel forwarding check:

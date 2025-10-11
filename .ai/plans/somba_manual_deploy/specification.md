@@ -65,6 +65,18 @@
 * `SOMBA_SHOVEL_CP_URI` (amqp(s) URI, e.g., `amqps://user:pass@cp-rabbit:5671/somba_v1`) **required if any shovel is enabled**
 * `SOMBA_SHOVEL_RECONNECT_MS` (default `5000`)
 
+**Control Plane RabbitMQ (local demo defaults)**
+
+* `CP_RABBITMQ_HOST` (default `cp-rabbitmq`)
+* `CP_RABBITMQ_PORT` (default `5673`)
+* `CP_RABBITMQ_MANAGEMENT_PORT` (default `25672`)
+* `CP_RABBITMQ_MANAGEMENT_USER` (default `admin`)
+* `CP_RABBITMQ_MANAGEMENT_PASSWORD` (secret; default `admin`)
+* `CP_SOMBA_AMQP_USERNAME` (default `cp_somba`)
+* `CP_SOMBA_AMQP_PASSWORD` (secret; default `somba`)
+
+> The CP variables are needed when running the bundled control-plane broker for demos. Deployments that target a live CP should override them with real credentials or disable the local CP services entirely.
+
 ### 4.2 RabbitMQ naming (exchanges, types, durability)
 
 All exchanges are **durable topic exchanges**:
@@ -168,7 +180,7 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
   Reads cameras from `SOMBA_CAMERAS_FILE`, loads Roboflow with ENV params, pulls RTSP, performs inference, emits **status** and **inference** to local RabbitMQ, exports **Prometheus metrics** on `SOMBA_METRICS_PORT`, and **/healthz**.
 
 * **edge_gateway**
-  Very thin helper to make ops easy: a simple **homepage at `/`** with a status table (cameras, last frame, FPS), prominent links to **worker /metrics**, **/healthz**, and **RabbitMQ UI**. It may expose a **/probe?camera=** endpoint to sanity-check RTSP connectivity.
+  Very thin helper to make ops easy: a simple **homepage at `/`** with a status table (cameras, last frame, FPS), prominent links to **worker /metrics**, **/healthz**, and **RabbitMQ UI**. It may expose a **/probe?camera=** endpoint to sanity-check RTSP connectivity. Diagnostics endpoints must remain reachable from the operator workstation; document known loopback quirks (e.g., macOS `curl` hangs) and provide the container IP as a fallback.
 
 * **RabbitMQ (edge)**
   One vhost `somba_v1`, user `somba`. Exchanges declared **durable** as above. **Shovel** transfers messages **edge → CP** per exchange, using `SOMBA_SHOVEL_CP_URI`.
@@ -181,6 +193,8 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 
 * `rabbitmq` — image `rabbitmq:3.13-management`, plugins: `rabbitmq_shovel`, `rabbitmq_shovel_management`.
 * `rabbitmq-init` — tiny sidecar that **declares vhost, user, exchanges** and **creates shovels** via the **HTTP management API**, using ENV (so we can keep secrets out of static definition files).
+* `cp_rabbitmq` — optional control-plane stand-in (same image) exposed on `${CP_RABBITMQ_PORT}` / `${CP_RABBITMQ_MANAGEMENT_PORT}` for local demos and validation.
+* `cp_rabbitmq-init` — mirrors the vhost/user/exchange declarations on the CP broker so the shovels have a ready destination (skip/disable when pointing at a real CP that manages its own topology).
 * `somba_worker` — the production worker (bind mounts `SOMBA_CAMERAS_FILE`).
 * `edge_gateway` — helper UI/API; binds to `/`.
 
@@ -191,6 +205,8 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 * **ack-mode:** `on-confirm`
 * **reconnect-delay:** `SOMBA_SHOVEL_RECONNECT_MS`
 * **direction:** strictly **edge → CP** (no return path).
+* **bootstrap:** provisioned by `rabbitmq-init` through the RabbitMQ Management API; `SOMBA_SHOVEL_CP_URI` **must** be set whenever either shovel flag is `true`, and the CP endpoint must accept connections before the init job runs.
+* **demo defaults:** the example `.env.edge` wires the shovels to the bundled `cp_rabbitmq` so a single `docker compose up` produces a working edge→CP pipeline. In production, override the URI/credentials or disable `cp_rabbitmq` entirely.
 
 ---
 
@@ -351,6 +367,7 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
     * Edge ID, worker version
     * Cameras table: `camera_uuid`, state, last_frame_ts, fps_in/fps_inferred
     * Links: `Worker /metrics`, `Worker /healthz`, `RabbitMQ UI`
+    * Surfaced metadata must come directly from the worker’s `/healthz` payload—workers now emit per-camera `state`, `reason`, `last_frame_ts`, and FPS counters. The gateway should treat `ok:false` responses or missing fields as “attention required” and display the `reasons[]` list prominently.
   * `GET /api/cameras` (optional): read `SOMBA_CAMERAS_FILE` and return a structured list (used by the homepage).
 
 **Goal / Pass-Fail**
@@ -373,7 +390,7 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 * `somba_pipeline/`
 
   * `src/somba/worker.py` (modify): wire inference path to Roboflow using env from Step 1; convert detections to `bbox_xywh_norm`.
-  * Ensure per-camera workers, reconnect logic, and AMQP publishing use the **contracts** unchanged.
+  * Ensure per-camera workers, reconnect logic, and AMQP publishing use the **contracts** unchanged. As live frames arrive, update `HealthReporter.set_camera_state(...)` with current `state`, `last_frame_ts`, and FPS snapshots so `/healthz` reflects reality and the gateway UI stays accurate. Increment the Prometheus counters/histograms introduced in Step 4 (RTSP frames, inference latency, AMQP publish totals) from the real pipeline paths.
 
 **Goal / Pass-Fail**
 
@@ -422,8 +439,8 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 
 * [ ] **ENV contract** exists; worker fails fast on missing RF secrets.
 * [ ] **AMQP contract** frozen and documented; smoke publish matches exactly.
-* [ ] **Compose** boots RabbitMQ (mgmt), declares vhost/user/exchanges, and **shovels** to CP when URI is set.
-* [ ] **Metrics** and **health** exposed; health reflects Roboflow/AMQP state.
+* [ ] **Compose** boots RabbitMQ (mgmt), declares vhost/user/exchanges, and **shovels** to CP when URI is set. Demo stack includes optional CP broker + init sidecar.
+* [ ] **Metrics** and **health** exposed; `/metrics` returns Prometheus text without charset warnings and `/healthz` reflects Roboflow/AMQP state end-to-end.
 * [ ] **edge_gateway** shows a diagnostics page at `/` (no subpaths), with links and camera status.
 * [ ] **Live inference** publishes messages that CP can consume without additional mapping.
 
@@ -445,3 +462,65 @@ cameras:
     rtsp: rtsp://user:pass@192.168.1.11:554/stream1
     zones: [driveway]
 ```
+
+---
+
+## Appendix — Step Report Documentation Standards
+
+All step implementation reports must follow the established format and style used in Steps 1-4. Each report should be placed in the appropriate component's `.ai/plans/somba_manual_deploy/` directory.
+
+### Required Structure
+
+1. **Header Format**
+   ```
+   ## Step X — [Brief Descriptive Title]
+   **Outcome:** ✅ Completed on `dev/somba_manual_deploy`
+   ```
+
+2. **Highlights Section**
+   - Technical implementation details
+   - Specific file paths, function names, environment variables
+   - Concrete changes made (not verification results)
+   - Action-oriented bullet points describing what was built/modified
+
+3. **Demo Snippet Section**
+   - Step-by-step commands with exact syntax
+   - **WATCH FOR:** What to look for in command output
+   - **VERIFY:** What confirms the feature is working correctly
+   - Include cleanup commands
+   - Test both success and error scenarios where applicable
+
+4. **Follow-ups Section** (optional)
+   - Future improvements or known issues
+   - Dependencies on other steps
+
+### Content Guidelines
+
+- **Implementation-focused, not verification-focused**: Report what was built, not what was tested
+- **Technical specificity**: Include exact file names, function names, environment variables
+- **Concise and actionable**: Use bullet points and short paragraphs
+- **Demo commands must be runnable**: Provide complete command sequences that work independently
+- **Consistent formatting**: Follow the exact style and tone of previous step reports
+
+### File Placement
+
+- Step reports should be placed in the component repository that owns the implementation
+- Example: Step 5 (edge_gateway) report goes in `edge_gateway/.ai/plans/somba_manual_deploy/`
+- Steps 1-4, 6 (somba_pipeline) reports go in `somba_pipeline/.ai/plans/somba_manual_deploy/`
+
+### Common Pitfalls to Avoid
+
+- ❌ Don't write verification reports when documenting implementation
+- ❌ Don't use tables, markdown formatting that differs from established style
+- ❌ Don't list requirements instead of implementation details
+- ❌ Don't include generic descriptions without technical specifics
+- ❌ Don't place reports in the wrong component repository
+
+### Reference Examples
+
+See the following for correct format and style:
+- `somba_pipeline/.ai/plans/somba_manual_deploy/step_1_report.md`
+- `somba_pipeline/.ai/plans/somba_manual_deploy/step_2_report.md`
+- `somba_pipeline/.ai/plans/somba_manual_deploy/step_3_report.md`
+- `somba_pipeline/.ai/plans/somba_manual_deploy/step_4_report.md`
+- `edge_gateway/.ai/plans/somba_manual_deploy/step_5_report.md`

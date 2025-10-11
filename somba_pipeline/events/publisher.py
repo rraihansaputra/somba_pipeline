@@ -36,6 +36,10 @@ class AmqpPublisher:
         self._status_exchange: Optional[AbstractExchange] = None
         self._inference_exchange: Optional[AbstractExchange] = None
 
+    @property
+    def is_connected(self) -> bool:
+        return self._connection is not None and not self._connection.is_closed
+
     async def __aenter__(self) -> "AmqpPublisher":
         await self.connect()
         return self
@@ -135,4 +139,3 @@ class AmqpPublisher:
             raise PublishError(
                 f"Failed to publish to {exchange.name!r}: {exc}"
             ) from exc
-

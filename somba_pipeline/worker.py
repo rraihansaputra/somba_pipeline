@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import sys
 from datetime import datetime, timezone
@@ -37,6 +38,8 @@ class EdgeWorker:
         self.config = config
         self.metrics = METRICS
         self.health = HealthReporter(config.edge_id)
+        self.health.set_roboflow(True, "roboflow configuration loaded")
+        self.health.set_amqp(False, "amqp connection not yet established")
         for camera in config.cameras.cameras:
             self.health.set_camera_state(
                 camera_uuid=camera["camera_uuid"],
@@ -48,6 +51,9 @@ class EdgeWorker:
             accel=config.roboflow.accel,
         )
         self._stop_event = asyncio.Event()
+        self._amqp_retry_seconds = max(2.0, min(30.0, config.shovel.reconnect_ms / 1000))
+        self._publisher = AmqpPublisher(config)
+        self._background_tasks: list[asyncio.Task[None]] = []
         self._app = web.Application()
         self._app["health_reporter"] = self.health
         self._app.add_routes(
@@ -60,7 +66,7 @@ class EdgeWorker:
         self._site: Optional[web.TCPSite] = None
 
     async def run(self) -> None:
-        await self._start_http()
+        await self.start()
         LOG.info(
             "Worker ready on edge_id=%s listening for metrics on port %s",
             self.config.edge_id,
@@ -72,12 +78,36 @@ class EdgeWorker:
             self._stop_event.set()
             raise
         finally:
-            await self._shutdown_http()
+            await self.stop()
             LOG.info("Worker shutdown complete.")
 
     def request_stop(self) -> None:
         if not self._stop_event.is_set():
             self._stop_event.set()
+
+    @property
+    def publisher(self) -> AmqpPublisher:
+        return self._publisher
+
+    async def start(self) -> None:
+        if self._stop_event.is_set():
+            self._stop_event.clear()
+        self.health.set_amqp(False, "amqp connection not yet established")
+        await self._start_http()
+        if not any(task.get_name() == "amqp-monitor" for task in self._background_tasks):
+            task = asyncio.create_task(self._amqp_monitor_loop(), name="amqp-monitor")
+            self._background_tasks.append(task)
+
+    async def stop(self) -> None:
+        self.health.set_amqp(False, "worker stopping")
+        for task in list(self._background_tasks):
+            task.cancel()
+        for task in list(self._background_tasks):
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            self._background_tasks.remove(task)
+        await self._publisher.close()
+        await self._shutdown_http()
 
     async def _start_http(self) -> None:
         if self._runner is not None:
@@ -99,8 +129,60 @@ class EdgeWorker:
             await self._runner.cleanup()
             self._runner = None
 
+    async def _amqp_monitor_loop(self) -> None:
+        LOG.info(
+            "Starting AMQP monitor (host=%s port=%s vhost=%s retry=%.1fs)",
+            self.config.amqp.host,
+            self.config.amqp.port,
+            self.config.amqp.vhost,
+            self._amqp_retry_seconds,
+        )
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    await self._publisher.connect()
+                except PublishError as exc:
+                    msg = f"amqp connection failed: {exc}"
+                    LOG.warning("%s", msg)
+                    self.health.set_amqp(False, msg)
+                    triggered = await self._wait_for_stop(self._amqp_retry_seconds)
+                    if triggered:
+                        break
+                    continue
 
-async def _run_smoke_publish(config: EdgeConfig) -> None:
+                self.health.set_amqp(True, "amqp connected")
+                LOG.info("AMQP connection established to %s:%s", self.config.amqp.host, self.config.amqp.port)
+
+                try:
+                    while not self._stop_event.is_set():
+                        triggered = await self._wait_for_stop(self._amqp_retry_seconds)
+                        if triggered:
+                            break
+                        if not self._publisher.is_connected:
+                            LOG.warning("AMQP connection lost; attempting reconnect")
+                            self.health.set_amqp(False, "amqp connection lost; reconnecting")
+                            break
+                    if self._stop_event.is_set():
+                        break
+                finally:
+                    await self._publisher.close()
+        except asyncio.CancelledError:
+            LOG.debug("AMQP monitor cancelled")
+            raise
+        finally:
+            LOG.info("AMQP monitor loop exiting")
+
+    async def _wait_for_stop(self, timeout: float) -> bool:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+
+def _build_smoke_payloads(
+    config: EdgeConfig,
+) -> tuple[str, list[Dict[str, Any]], Dict[str, Any]]:
     now = datetime.now(timezone.utc)
     ts = now.isoformat().replace("+00:00", "Z")
     cameras = config.cameras.cameras
@@ -116,7 +198,7 @@ async def _run_smoke_publish(config: EdgeConfig) -> None:
         for cam in cameras
     ]
 
-    heartbeat = {
+    heartbeat: Dict[str, Any] = {
         "schema_version": "v1",
         "ts_utc": ts,
         "edge": {
@@ -136,6 +218,16 @@ async def _run_smoke_publish(config: EdgeConfig) -> None:
         "cameras": camera_statuses,
     }
 
+    return ts, camera_statuses, heartbeat
+
+
+async def _publish_smoke_messages(
+    config: EdgeConfig,
+    ts_utc: str,
+    camera_statuses: list[Dict[str, Any]],
+    heartbeat: Dict[str, Any],
+) -> None:
+    cameras = config.cameras.cameras
     async with AmqpPublisher(config) as publisher:
         heartbeat_routing_key = status_edge_routing_key(config.edge_id)
         try:
@@ -167,7 +259,7 @@ async def _run_smoke_publish(config: EdgeConfig) -> None:
             inference_route = inference_routing_key(config.edge_id, camera_uuid)
             inference_payload = {
                 "schema_version": "v1",
-                "ts_utc": ts,
+                "ts_utc": ts_utc,
                 "edge_id": config.edge_id,
                 "camera_uuid": camera_uuid,
                 "frame": {"w": 1920, "h": 1080, "fps": 12.0, "index": idx},
@@ -200,6 +292,44 @@ async def _run_smoke_publish(config: EdgeConfig) -> None:
                 LOG.info("Published inference message to %s", inference_route)
 
 
+async def _run_smoke_publish(config: EdgeConfig) -> None:
+    ts, camera_statuses, heartbeat = _build_smoke_payloads(config)
+    await _publish_smoke_messages(config, ts, camera_statuses, heartbeat)
+
+
+async def _run_smoke_publish_demo(config: EdgeConfig, hold_seconds: float) -> None:
+    hold_seconds = max(0.0, hold_seconds)
+    worker = EdgeWorker(config)
+    await worker.start()
+    ts, camera_statuses, heartbeat = _build_smoke_payloads(config)
+    try:
+        await _publish_smoke_messages(config, ts, camera_statuses, heartbeat)
+        for status in camera_statuses:
+            worker.health.set_camera_state(
+                camera_uuid=status["camera_uuid"],
+                state=status["state"],
+                reason="synthetic smoke demo",
+                last_frame_ts=status.get("last_frame_ts"),
+                fps_in=status.get("fps_in"),
+                fps_inferred=status.get("fps_inferred"),
+            )
+        worker.health.set_amqp(True, "amqp connected (smoke demo)")
+        if hold_seconds > 0:
+            LOG.info(
+                "Smoke publish complete; metrics and health available on http://localhost:%s for %.1fs",
+                config.metrics_port,
+                hold_seconds,
+            )
+            try:
+                await asyncio.sleep(hold_seconds)
+            except asyncio.CancelledError:
+                LOG.info("Smoke publish demo interrupted; shutting down")
+                raise
+    finally:
+        worker.request_stop()
+        await worker.stop()
+
+
 def _configure_logging(level: str) -> None:
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
@@ -221,6 +351,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Publish synthetic status and inference envelopes to RabbitMQ and exit",
     )
+    parser.add_argument(
+        "--smoke-hold-seconds",
+        type=float,
+        default=5.0,
+        help=(
+            "When used with --smoke-publish, keep /metrics and /healthz alive for "
+            "this many seconds so they can be inspected (default: 5)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -241,9 +380,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.smoke_publish:
-        LOG.info("Running smoke publish mode")
+        LOG.info("Running smoke publish mode (hold %.1fs for diagnostics)", args.smoke_hold_seconds)
         try:
-            asyncio.run(_run_smoke_publish(config))
+            asyncio.run(_run_smoke_publish_demo(config, args.smoke_hold_seconds))
         except Exception:
             LOG.exception("Smoke publish failed")
             return 1
