@@ -92,4 +92,4 @@ METRICS = create_metrics_registry()
 
 async def metrics_handler(_request: web.Request) -> web.Response:
     payload = generate_latest(REGISTRY)
-    return web.Response(body=payload, headers={"Content-Type": CONTENT_TYPE_LATEST})
+    return web.Response(body=payload, content_type="text/plain; version=0.0.4")

@@ -1,5 +1,50 @@
 # SOMBA Edge AMQP Contract (Frozen)
 
+## 4.1 Environment Variables (authoritative names)
+
+**Roboflow (required)**
+
+* `SOMBA_ROBOFLOW_API_KEY` (secret)
+* `SOMBA_ROBOFLOW_WORKSPACE` (string, e.g., `acme`)
+* `SOMBA_ROBOFLOW_WORKFLOW_ID` (string, e.g., `people-vehicle-v7`)
+* `SOMBA_ROBOFLOW_API_BASE` (optional, default `https://api.roboflow.com`)
+* `SOMBA_ACCEL` (`auto|cpu|igpu|cuda|coral|hailo`, default `auto`)
+
+**Cameras & runtime**
+
+* `SOMBA_CAMERAS_FILE` (path to YAML/JSON, default `/etc/somba/cameras.yaml`)
+* `SOMBA_EDGE_ID` (string; if absent, generate + persist to `/var/lib/somba/edge_id`)
+* `SOMBA_METRICS_PORT` (int, default `9108`)
+* `SOMBA_LOG_LEVEL` (`INFO|DEBUG|WARN|ERROR`, default `INFO`)
+
+**AMQP (edge-local)**
+
+* `SOMBA_AMQP_HOST` (default `rabbitmq`)
+* `SOMBA_AMQP_PORT` (default `5672`)
+* `SOMBA_AMQP_VHOST` (default `somba_v1`)
+* `SOMBA_AMQP_USERNAME` (default `somba`)
+* `SOMBA_AMQP_PASSWORD` (secret; default `somba`)
+* `SOMBA_AMQP_TLS` (`true|false`, default `false`)
+
+**Shovel to CP (edge → CP)**
+
+* `SOMBA_SHOVEL_ENABLE_STATUS` (`true|false`, default `true`)
+* `SOMBA_SHOVEL_ENABLE_INFERENCE` (`true|false`, default `true`)
+* `SOMBA_SHOVEL_CP_URI` (amqp(s) URI, e.g., `amqps://user:pass@cp-rabbit:5671/somba_v1`) **required if any shovel is enabled**
+* `SOMBA_SHOVEL_RECONNECT_MS` (default `5000`)
+
+**Control Plane RabbitMQ (local demo defaults)**
+
+* `CP_RABBITMQ_HOST` (default `cp-rabbitmq`)
+* `CP_RABBITMQ_PORT` (default `5673`)
+* `CP_RABBITMQ_MANAGEMENT_PORT` (default `25672`)
+* `CP_RABBITMQ_MANAGEMENT_USER` (default `admin`)
+* `CP_RABBITMQ_MANAGEMENT_PASSWORD` (secret; default `admin`)
+* `CP_SOMBA_AMQP_USERNAME` (default `cp_somba`)
+* `CP_SOMBA_AMQP_PASSWORD` (secret; default `somba`)
+
+> The CP variables are needed when running the bundled control-plane broker for demos. Deployments that target a live CP should override them with real credentials or disable the local CP services entirely.
+
 ## 4.2 RabbitMQ naming (exchanges, types, durability)
 
 All exchanges are **durable topic exchanges**:

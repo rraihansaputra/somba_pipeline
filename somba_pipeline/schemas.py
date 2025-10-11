@@ -201,6 +201,22 @@ class StatusEvent(BaseModel):
     ts: str = Field(..., description="Event timestamp")
 
 
+class WorkerHealthEvent(BaseModel):
+    """Worker health event for monitoring."""
+
+    type: str = Field("worker.health", description="Event type")
+    worker_id: str = Field(..., description="Worker ID")
+    runner_id: str = Field(..., description="Runner ID")
+    shard_id: str = Field(..., description="Shard ID")
+    status: str = Field(..., description="Worker status (healthy, unhealthy, unknown)")
+    cameras_active: int = Field(..., description="Number of active cameras")
+    cpu_percent: float = Field(..., description="CPU usage percentage")
+    memory_mb: int = Field(..., description="Memory usage in MB")
+    gpu_utilization: Optional[float] = Field(None, description="GPU utilization percentage")
+    last_heartbeat: str = Field(..., description="Last heartbeat timestamp")
+    ts: str = Field(..., description="Event timestamp")
+
+
 class ErrorEvent(BaseModel):
     """Stream error event."""
 

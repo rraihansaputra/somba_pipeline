@@ -1,0 +1,13 @@
+aio-pika==9.3.1
+asyncio-mqtt==0.16.1
+aiohttp==3.10.5
+ulid-py==1.1.0
+psutil==6.1.1
+pynvml==13.0.1
+requests==2.32.3
+numpy==1.26.4
+opencv-python==4.10.0.84
+prometheus-client==0.20.0
+pydantic==2.10.4
+clickhouse-driver==0.2.6
+PyYAML==6.0.2

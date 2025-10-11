@@ -161,6 +161,9 @@ ProductionWorker
     └── Zone statistics
 ```
 
+### Motion Gating Monkey Patch
+- For pre-inference motion gating while using `init_with_workflow(...)`, the worker installs a wrapper over the pipeline’s internal `_on_video_frame`. This avoids wasted inference when there is no motion and preserves batch alignment. See `docs/motion_gating_monkey_patch.md` for details, risks, and alternatives.
+
 ## Performance Characteristics
 
 Based on the implementation:

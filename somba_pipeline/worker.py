@@ -4,11 +4,29 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import sys
+import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from aiohttp import web
+from inference.core.interfaces.camera.entities import StatusUpdate, VideoFrame
+from inference.core.interfaces.camera.video_source import (
+    SOURCE_ERROR_EVENT,
+    SOURCE_STATE_UPDATE_EVENT,
+    StreamState,
+)
+from inference.core.interfaces.stream.entities import AnyPrediction
+from inference.core.interfaces.stream.inference_pipeline import (
+    INFERENCE_ERROR_EVENT,
+    INFERENCE_THREAD_FINISHED_EVENT,
+    INFERENCE_THREAD_STARTED_EVENT,
+    SOURCE_CONNECTION_ATTEMPT_FAILED_EVENT,
+    SOURCE_CONNECTION_LOST_EVENT,
+    InferencePipeline,
+)
 
 from .core import ConfigError, EdgeConfig, format_config_report, load_edge_config
 from .events import (
@@ -27,33 +45,76 @@ from .metrics import METRICS, metrics_handler
 LOG = logging.getLogger("somba.worker")
 
 
-class EdgeWorker:
-    """
-    Main worker orchestrator.  The implementation is layered to make it easy
-    to exercise specific behaviours (config validation, smoke publishing,
-    full pipeline) independently during staged development.
-    """
+def _isoformat(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
 
-    def __init__(self, config: EdgeConfig):
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+@dataclass(slots=True)
+class CameraRuntime:
+    uuid: str
+    source_id: int
+    name: str
+    fps_in: float = 0.0
+    fps_inferred: float = 0.0
+    last_frame_ts: Optional[datetime] = None
+    last_frame_iso: Optional[str] = None
+    last_frame_monotonic: Optional[float] = None
+    last_latency_ms: Optional[float] = None
+
+
+class EdgeWorker:
+    """Edge worker orchestrating Roboflow inference and event publishing."""
+
+    def __init__(self, config: EdgeConfig, *, enable_pipeline: bool = True):
         self.config = config
         self.metrics = METRICS
         self.health = HealthReporter(config.edge_id)
-        self.health.set_roboflow(True, "roboflow configuration loaded")
+        self.health.version = f"somba_pipeline@{config.package_version}"
         self.health.set_amqp(False, "amqp connection not yet established")
-        for camera in config.cameras.cameras:
-            self.health.set_camera_state(
-                camera_uuid=camera["camera_uuid"],
-                state="connecting",
-                reason="pipeline not initialised",
-            )
+        if enable_pipeline:
+            self.health.set_roboflow(False, "roboflow pipeline not initialised")
+        else:
+            self.health.set_roboflow(True, "pipeline disabled (smoke mode)")
+
         self.metrics.set_build_info(
             version=f"somba_pipeline@{config.package_version}",
             accel=config.roboflow.accel,
         )
+
+        self._enable_pipeline = enable_pipeline
+        self._publisher = AmqpPublisher(config)
         self._stop_event = asyncio.Event()
         self._amqp_retry_seconds = max(2.0, min(30.0, config.shovel.reconnect_ms / 1000))
-        self._publisher = AmqpPublisher(config)
-        self._background_tasks: list[asyncio.Task[None]] = []
+        self._background_tasks: List[asyncio.Task[None]] = []
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pipeline: Optional[InferencePipeline] = None
+        self._start_time = datetime.now(timezone.utc)
+        self._status_interval = 10.0
+
+        self._camera_by_source: Dict[int, CameraRuntime] = {}
+        self._camera_by_uuid: Dict[str, CameraRuntime] = {}
+        for idx, camera in enumerate(config.cameras.cameras):
+            runtime = CameraRuntime(
+                uuid=camera["camera_uuid"],
+                source_id=idx,
+                name=camera.get("name") or camera["camera_uuid"],
+            )
+            self._camera_by_source[idx] = runtime
+            self._camera_by_uuid[runtime.uuid] = runtime
+            self.health.set_camera_state(
+                camera_uuid=runtime.uuid,
+                state="connecting" if enable_pipeline else "up",
+                reason="pipeline not initialised" if enable_pipeline else "smoke demo",
+            )
+
         self._app = web.Application()
         self._app["health_reporter"] = self.health
         self._app.add_routes(
@@ -92,14 +153,23 @@ class EdgeWorker:
     async def start(self) -> None:
         if self._stop_event.is_set():
             self._stop_event.clear()
+        self._loop = asyncio.get_running_loop()
         self.health.set_amqp(False, "amqp connection not yet established")
         await self._start_http()
-        if not any(task.get_name() == "amqp-monitor" for task in self._background_tasks):
+        if not self._has_task("amqp-monitor"):
             task = asyncio.create_task(self._amqp_monitor_loop(), name="amqp-monitor")
+            self._background_tasks.append(task)
+        if self._enable_pipeline and self._pipeline is None:
+            await self._start_pipeline()
+        if self._enable_pipeline and not self._has_task("status-publisher"):
+            task = asyncio.create_task(self._status_publisher_loop(), name="status-publisher")
             self._background_tasks.append(task)
 
     async def stop(self) -> None:
         self.health.set_amqp(False, "worker stopping")
+        if self._enable_pipeline:
+            self.health.set_roboflow(False, "worker stopping")
+        await self._stop_pipeline()
         for task in list(self._background_tasks):
             task.cancel()
         for task in list(self._background_tasks):
@@ -108,6 +178,9 @@ class EdgeWorker:
             self._background_tasks.remove(task)
         await self._publisher.close()
         await self._shutdown_http()
+
+    def _has_task(self, name: str) -> bool:
+        return any(task.get_name() == name and not task.done() for task in self._background_tasks)
 
     async def _start_http(self) -> None:
         if self._runner is not None:
@@ -128,6 +201,373 @@ class EdgeWorker:
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
+
+    async def _start_pipeline(self) -> None:
+        if self._pipeline is not None or not self._enable_pipeline:
+            return
+
+        video_sources = [camera.get("rtsp") for camera in self.config.cameras.cameras]
+        if not video_sources:
+            LOG.warning("No cameras configured; pipeline will remain disabled")
+            self.health.set_roboflow(False, "no cameras configured")
+            return
+
+        def _init_pipeline() -> InferencePipeline:
+            os.environ.setdefault("ROBOFLOW_API_KEY", self.config.roboflow.api_key)
+            if self.config.roboflow.api_base:
+                os.environ["ROBOFLOW_API_BASE"] = self.config.roboflow.api_base
+            os.environ.setdefault("INFERENCE_ACCELERATOR", self.config.roboflow.accel)
+            pipeline = InferencePipeline.init_with_workflow(
+                video_reference=video_sources,
+                workspace_name=self.config.roboflow.workspace,
+                workflow_id=self.config.roboflow.workflow_id,
+                api_key=self.config.roboflow.api_key,
+                on_prediction=self._pipeline_prediction_handler,
+                status_update_handlers=[self._pipeline_status_handler],
+            )
+            pipeline.start(use_main_thread=False)
+            return pipeline
+
+        self.health.set_roboflow(False, "initialising roboflow pipeline")
+        try:
+            self._pipeline = await asyncio.to_thread(_init_pipeline)
+        except Exception as exc:  # pragma: no cover - environment-specific failure
+            self.health.set_roboflow(False, f"roboflow init failed: {exc}")
+            LOG.exception("Failed to start Roboflow pipeline")
+            raise
+        else:
+            self.health.set_roboflow(True, "roboflow pipeline running")
+            LOG.info("Roboflow pipeline started with %d camera(s)", len(video_sources))
+
+    async def _stop_pipeline(self) -> None:
+        if self._pipeline is None:
+            return
+
+        pipeline = self._pipeline
+        self._pipeline = None
+
+        def _terminate() -> None:
+            try:
+                pipeline.terminate()
+            finally:
+                pipeline.join()
+
+        try:
+            await asyncio.to_thread(_terminate)
+        except Exception:  # pragma: no cover - defensive
+            LOG.exception("Error while stopping pipeline")
+
+    def _pipeline_prediction_handler(self, prediction: AnyPrediction, frame: VideoFrame) -> None:
+        if self._loop is None:
+            return
+        future = asyncio.run_coroutine_threadsafe(
+            self._handle_prediction(prediction, frame),
+            self._loop,
+        )
+        future.add_done_callback(self._log_future_exception)
+
+    def _pipeline_status_handler(self, update: StatusUpdate) -> None:
+        if self._loop is None:
+            return
+        future = asyncio.run_coroutine_threadsafe(
+            self._handle_status_update(update),
+            self._loop,
+        )
+        future.add_done_callback(self._log_future_exception)
+
+    @staticmethod
+    def _log_future_exception(fut: asyncio.Future[Any]) -> None:
+        try:
+            fut.result()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            LOG.exception("Pipeline callback failed")
+
+    async def _handle_status_update(self, update: StatusUpdate) -> None:
+        payload = update.payload or {}
+        if update.event_type == INFERENCE_THREAD_STARTED_EVENT:
+            self.health.set_roboflow(True, "roboflow pipeline running")
+            return
+        if update.event_type == INFERENCE_THREAD_FINISHED_EVENT:
+            self.health.set_roboflow(False, "roboflow pipeline stopped")
+            return
+        if update.event_type == INFERENCE_ERROR_EVENT:
+            reason = payload.get("error_message") or payload.get("error_type") or "inference error"
+            self.health.set_roboflow(False, str(reason))
+            return
+
+        source_id = payload.get("source_id")
+        if source_id is None:
+            return
+        runtime = self._camera_by_source.get(int(source_id))
+        if runtime is None:
+            return
+
+        if update.event_type == SOURCE_STATE_UPDATE_EVENT:
+            new_state = str(payload.get("new_state") or "").upper()
+            mapped = self._map_stream_state(new_state)
+            reason = f"stream state {new_state.lower()}" if new_state else "stream state update"
+            self.health.set_camera_state(runtime.uuid, mapped, reason=reason)
+            return
+
+        if update.event_type in {SOURCE_CONNECTION_ATTEMPT_FAILED_EVENT, SOURCE_CONNECTION_LOST_EVENT}:
+            self.health.set_camera_state(runtime.uuid, "error", reason=update.event_type.lower())
+            return
+
+        if update.event_type == SOURCE_ERROR_EVENT:
+            reason = payload.get("error_message") or payload.get("error_type") or "source error"
+            self.health.set_camera_state(runtime.uuid, "error", reason=str(reason))
+
+    async def _handle_prediction(self, prediction: AnyPrediction, video_frame: VideoFrame) -> None:
+        source_id = video_frame.source_id
+        if source_id is None:
+            return
+        runtime = self._camera_by_source.get(int(source_id))
+        if runtime is None:
+            return
+
+        prev_monotonic = runtime.last_frame_monotonic
+        now_monotonic = time.monotonic()
+        runtime.last_frame_monotonic = now_monotonic
+
+        frame_ts = video_frame.frame_timestamp or datetime.now(timezone.utc)
+        runtime.last_frame_ts = frame_ts if frame_ts.tzinfo else frame_ts.replace(tzinfo=timezone.utc)
+        runtime.last_frame_iso = _isoformat(runtime.last_frame_ts)
+
+        fps_in_fallback = video_frame.measured_fps or video_frame.fps
+        runtime.fps_in = self._compute_fps(runtime.fps_in, prev_monotonic, now_monotonic, fps_in_fallback)
+        runtime.fps_inferred = self._compute_fps(runtime.fps_inferred, prev_monotonic, now_monotonic)
+
+        latency_ms = max(0.0, (datetime.now(timezone.utc) - runtime.last_frame_ts).total_seconds() * 1000.0)
+        runtime.last_latency_ms = latency_ms
+
+        self.metrics.record_rtsp_frame(runtime.uuid)
+        self.metrics.record_inference_frame(runtime.uuid, latency_ms)
+
+        self.health.set_camera_state(
+            runtime.uuid,
+            state="up",
+            reason="stream running",
+            last_frame_ts=runtime.last_frame_iso,
+            fps_in=round(runtime.fps_in, 2) if runtime.fps_in > 0 else None,
+            fps_inferred=round(runtime.fps_inferred, 2) if runtime.fps_inferred > 0 else None,
+        )
+
+        frame_h, frame_w = video_frame.image.shape[:2]
+        detections = self._prepare_detections(prediction, frame_w, frame_h)
+        payload = {
+            "schema_version": "v1",
+            "ts_utc": _now_iso(),
+            "edge_id": self.config.edge_id,
+            "camera_uuid": runtime.uuid,
+            "frame": {
+                "w": frame_w,
+                "h": frame_h,
+                "fps": self._frame_fps_value(video_frame, runtime),
+                "index": int(video_frame.frame_id),
+            },
+            "detections": detections,
+            "pipeline": {
+                "roboflow": {"workflow_id": self.config.roboflow.workflow_id},
+                "accel": self.config.roboflow.accel,
+            },
+        }
+
+        routing_key = inference_routing_key(self.config.edge_id, runtime.uuid)
+        await self._publish_inference(routing_key, payload, runtime.uuid)
+
+    def _prepare_detections(self, prediction: Any, frame_w: int, frame_h: int) -> List[Dict[str, Any]]:
+        if frame_w <= 0 or frame_h <= 0:
+            return []
+        candidates: List[Dict[str, Any]] = []
+        if isinstance(prediction, dict):
+            if isinstance(prediction.get("predictions"), list):
+                candidates = prediction["predictions"]  # type: ignore[assignment]
+            elif isinstance(prediction.get("detections"), list):
+                candidates = prediction["detections"]  # type: ignore[assignment]
+        elif isinstance(prediction, list):
+            candidates = [item for item in prediction if isinstance(item, dict)]
+
+        detections: List[Dict[str, Any]] = []
+        for det in candidates:
+            try:
+                x_c = float(det.get("x") or det.get("center_x"))
+                y_c = float(det.get("y") or det.get("center_y"))
+                w = float(det.get("width") or det.get("w"))
+                h = float(det.get("height") or det.get("h"))
+            except (TypeError, ValueError):
+                continue
+            if w <= 0 or h <= 0:
+                continue
+
+            x0 = max(0.0, min(1.0, (x_c - w / 2) / frame_w))
+            y0 = max(0.0, min(1.0, (y_c - h / 2) / frame_h))
+            w_norm = max(0.0, min(1.0, w / frame_w))
+            h_norm = max(0.0, min(1.0, h / frame_h))
+
+            conf_raw = det.get("confidence") or det.get("score") or det.get("conf")
+            try:
+                conf_val = float(conf_raw) if conf_raw is not None else 0.0
+            except (TypeError, ValueError):
+                conf_val = 0.0
+            conf_val = max(0.0, min(1.0, conf_val))
+
+            label = det.get("class") or det.get("label") or det.get("name") or "object"
+
+            detection: Dict[str, Any] = {
+                "label": str(label),
+                "conf": conf_val,
+                "bbox_xywh_norm": {
+                    "x": round(x0, 6),
+                    "y": round(y0, 6),
+                    "w": round(w_norm, 6),
+                    "h": round(h_norm, 6),
+                },
+            }
+            if det.get("zone"):
+                detection["zone"] = det["zone"]
+            if det.get("track_id"):
+                detection["track_id"] = str(det["track_id"])
+            detections.append(detection)
+        return detections
+
+    def _frame_fps_value(self, frame: VideoFrame, runtime: CameraRuntime) -> float:
+        fps = frame.measured_fps or frame.fps
+        if fps and fps > 0:
+            return float(fps)
+        if runtime.fps_inferred > 0:
+            return round(runtime.fps_inferred, 2)
+        return 0.0
+
+    async def _publish_inference(self, routing_key: str, payload: Dict[str, Any], camera_uuid: str) -> None:
+        if not self._publisher.is_connected:
+            self.metrics.record_amqp_publish(INFERENCE_EXCHANGE, "fail")
+            LOG.debug("Skipping inference publish for %s; AMQP not connected", camera_uuid)
+            return
+        try:
+            await self._publisher.publish_inference(routing_key, payload, camera_uuid=camera_uuid)
+        except PublishError as exc:
+            self.metrics.record_amqp_publish(INFERENCE_EXCHANGE, "fail")
+            self.health.set_amqp(False, f"amqp publish failed: {exc}")
+            LOG.warning("Publish inference failed for %s: %s", routing_key, exc)
+        else:
+            self.metrics.record_amqp_publish(INFERENCE_EXCHANGE, "ok")
+
+    async def _status_publisher_loop(self) -> None:
+        LOG.info("Status publisher loop started (interval=%.1fs)", self._status_interval)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    await self._publish_status_snapshot()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    LOG.exception("Failed to publish status snapshot")
+                triggered = await self._wait_for_stop(self._status_interval)
+                if triggered:
+                    break
+        except asyncio.CancelledError:
+            LOG.debug("Status publisher cancelled")
+            raise
+        finally:
+            LOG.info("Status publisher loop exiting")
+
+    async def _publish_status_snapshot(self) -> None:
+        if not self._publisher.is_connected:
+            return
+        snapshot = self.health.snapshot()
+        cameras_component = snapshot.get("components", {}).get("cameras", {})  # type: ignore[assignment]
+        camera_entries: List[Dict[str, Any]] = []
+        for camera_uuid, info in cameras_component.items():
+            if not isinstance(info, dict):
+                continue
+            entry = {
+                "camera_uuid": camera_uuid,
+                "state": info.get("state", "unknown"),
+                "last_frame_ts": info.get("last_frame_ts"),
+                "fps_in": info.get("fps_in"),
+                "fps_inferred": info.get("fps_inferred"),
+            }
+            if info.get("reason"):
+                entry["reason"] = info.get("reason")
+            camera_entries.append(entry)
+
+        heartbeat = {
+            "schema_version": "v1",
+            "ts_utc": _now_iso(),
+            "edge": {
+                "edge_id": self.config.edge_id,
+                "hostname": self.config.hostname,
+                "version": snapshot.get("version"),
+            },
+            "pipeline": {
+                "roboflow": {
+                    "workspace": self.config.roboflow.workspace,
+                    "workflow_id": self.config.roboflow.workflow_id,
+                },
+                "accel": self.config.roboflow.accel,
+                "uptime_s": int((datetime.now(timezone.utc) - self._start_time).total_seconds()),
+            },
+            "amqp": {"state": "up" if self.health.amqp_ok else "down"},
+            "cameras": camera_entries[:20],
+        }
+
+        await self._publish_status(status_edge_routing_key(self.config.edge_id), heartbeat)
+        for camera in camera_entries:
+            single_payload = {
+                "schema_version": heartbeat["schema_version"],
+                "ts_utc": heartbeat["ts_utc"],
+                "edge": heartbeat["edge"],
+                "pipeline": heartbeat["pipeline"],
+                "amqp": heartbeat["amqp"],
+                "cameras": [camera],
+            }
+            routing = status_camera_routing_key(self.config.edge_id, camera["camera_uuid"])
+            await self._publish_status(routing, single_payload)
+
+    async def _publish_status(self, routing_key: str, payload: Dict[str, Any]) -> None:
+        if not self._publisher.is_connected:
+            self.metrics.record_amqp_publish(STATUS_EXCHANGE, "fail")
+            return
+        try:
+            await self._publisher.publish_status(routing_key, payload)
+        except PublishError as exc:
+            self.metrics.record_amqp_publish(STATUS_EXCHANGE, "fail")
+            self.health.set_amqp(False, f"amqp publish failed: {exc}")
+            LOG.warning("Publish status failed for %s: %s", routing_key, exc)
+        else:
+            self.metrics.record_amqp_publish(STATUS_EXCHANGE, "ok")
+
+    @staticmethod
+    def _compute_fps(current: float, previous_monotonic: Optional[float], now_monotonic: float, fallback: Optional[float] = None) -> float:
+        if fallback and fallback > 0:
+            return float(fallback)
+        if previous_monotonic is None:
+            return current
+        delta = now_monotonic - previous_monotonic
+        if delta <= 0:
+            return current
+        instantaneous = 1.0 / delta
+        if current <= 0:
+            return instantaneous
+        return (0.7 * current) + (0.3 * instantaneous)
+
+    @staticmethod
+    def _map_stream_state(state_name: str) -> str:
+        if not state_name:
+            return "connecting"
+        try:
+            stream_state = StreamState[state_name]
+        except KeyError:
+            return "connecting"
+        if stream_state is StreamState.RUNNING:
+            return "up"
+        if stream_state in {StreamState.ERROR}:
+            return "error"
+        if stream_state in {StreamState.ENDED, StreamState.TERMINATING, StreamState.PAUSED, StreamState.MUTED}:
+            return "down"
+        return "connecting"
 
     async def _amqp_monitor_loop(self) -> None:
         LOG.info(
@@ -182,12 +622,12 @@ class EdgeWorker:
 
 def _build_smoke_payloads(
     config: EdgeConfig,
-) -> tuple[str, list[Dict[str, Any]], Dict[str, Any]]:
+) -> tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
     now = datetime.now(timezone.utc)
     ts = now.isoformat().replace("+00:00", "Z")
     cameras = config.cameras.cameras
 
-    camera_statuses: list[Dict[str, Any]] = [
+    camera_statuses: List[Dict[str, Any]] = [
         {
             "camera_uuid": cam["camera_uuid"],
             "state": "up",
@@ -224,7 +664,7 @@ def _build_smoke_payloads(
 async def _publish_smoke_messages(
     config: EdgeConfig,
     ts_utc: str,
-    camera_statuses: list[Dict[str, Any]],
+    camera_statuses: List[Dict[str, Any]],
     heartbeat: Dict[str, Any],
 ) -> None:
     cameras = config.cameras.cameras
@@ -299,7 +739,7 @@ async def _run_smoke_publish(config: EdgeConfig) -> None:
 
 async def _run_smoke_publish_demo(config: EdgeConfig, hold_seconds: float) -> None:
     hold_seconds = max(0.0, hold_seconds)
-    worker = EdgeWorker(config)
+    worker = EdgeWorker(config, enable_pipeline=False)
     await worker.start()
     ts, camera_statuses, heartbeat = _build_smoke_payloads(config)
     try:
@@ -337,7 +777,7 @@ def _configure_logging(level: str) -> None:
     )
 
 
-def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="SOMBA edge worker (manual config, Roboflow-only)",
     )
@@ -363,7 +803,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
 
     try:

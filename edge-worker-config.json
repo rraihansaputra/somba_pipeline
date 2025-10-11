@@ -1,0 +1,79 @@
+{
+  "runner_id": "runner-edge-01",
+  "shard_id": "shard-001",
+  "max_fps": 6,
+  "sources": [
+    {
+      "camera_uuid": "cam-aabbccdd",
+      "url": "rtsp://admin:password@192.168.1.100:554/stream1",
+      "tenant_id": "tenant-edge-001",
+      "site_id": "site-edge-01"
+    },
+    {
+      "camera_uuid": "cam-ccddeeff",
+      "url": "rtsp://admin:password@192.168.1.101:554/stream1",
+      "tenant_id": "tenant-edge-001",
+      "site_id": "site-edge-01"
+    }
+  ],
+  "amqp": {
+    "host": "edge-rabbitmq",
+    "port": "5672",
+    "username": "guest",
+    "password": "guest",
+    "vhost": "/",
+    "ex_detect": "edge.events",
+    "ex_status": "edge.events"
+  },
+  "cp": {
+    "url": "http://somba:8000",
+    "api_key": "cp-api-key-001"
+  },
+  "telemetry": {
+    "metrics_port": 9109
+  },
+  "cameras": {
+    "cam-aabbccdd": {
+      "camera_uuid": "cam-aabbccdd",
+      "zones": [
+        {
+          "zone_id": 1,
+          "name": "Entrance",
+          "kind": "include",
+          "priority": 100,
+          "polygon": [[0, 0], [640, 0], [640, 480], [0, 480]],
+          "allow_labels": ["person", "vehicle"],
+          "min_score": 0.3
+        }
+      ],
+      "motion_gating": {
+        "enabled": true,
+        "downscale": 0.5,
+        "min_area_px": 1500,
+        "cooldown_frames": 2,
+        "noise_floor": 12
+      }
+    },
+    "cam-ccddeeff": {
+      "camera_uuid": "cam-ccddeeff",
+      "zones": [
+        {
+          "zone_id": 1,
+          "name": "Parking Lot",
+          "kind": "include",
+          "priority": 100,
+          "polygon": [[0, 0], [640, 0], [640, 480], [0, 480]],
+          "allow_labels": ["vehicle", "person"],
+          "min_score": 0.3
+        }
+      ],
+      "motion_gating": {
+        "enabled": true,
+        "downscale": 0.5,
+        "min_area_px": 1500,
+        "cooldown_frames": 2,
+        "noise_floor": 12
+      }
+    }
+  }
+}

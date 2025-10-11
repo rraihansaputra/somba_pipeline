@@ -20,6 +20,7 @@ class CameraHealth:
 @dataclass(slots=True)
 class HealthReporter:
     edge_id: str
+    version: str = "unknown"
     roboflow_ok: bool = False
     roboflow_reason: str = "roboflow runtime not initialised"
     amqp_ok: bool = False
@@ -78,6 +79,7 @@ class HealthReporter:
                     reasons.append(f"camera:{camera_uuid} state={health.state}")
         return {
             "edge_id": self.edge_id,
+            "version": self.version,
             "ok": not reasons,
             "reasons": reasons,
             "components": {

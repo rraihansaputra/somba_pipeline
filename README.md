@@ -75,9 +75,42 @@ curl http://localhost:9108/healthz | jq
 
 Use `--smoke-hold-seconds 0` in automation (the verification script does this) to keep smoke runs fast.
 
-### 3. Next Steps
+### 4. Bring up the diagnostics stack (worker + RabbitMQ + gateway)
 
-Steps 3–6 (compose stack, metrics/health, diagnostics UI, and live inference wiring) are documented in detail in `.ai/plans/somba_manual_deploy/specification.md`. Progress reports for each step live in `.ai/plans/somba_manual_deploy/step_X_report.md`.
+The edge compose file launches RabbitMQ (with shovels and management UI), the production worker, and the diagnostics gateway in one command. Review `deploy/README.md` for the full runbook; the quick start is:
+
+```bash
+cd deploy
+cp .env.edge.example .env.edge    # fill in Roboflow + shovel credentials
+docker compose -f docker-compose.edge.yml up --build
+```
+
+- Worker metrics/health: `http://localhost:${SOMBA_METRICS_PORT:-9108}`
+- Diagnostics UI: `http://localhost:${EDGE_GATEWAY_PORT:-7010}` (shows edge ID, worker version, per-camera state, and quick links)
+- RabbitMQ management UI: `http://localhost:${SOMBA_RABBITMQ_MANAGEMENT_PORT:-15672}`
+
+Enable the shovels in `.env.edge` (`SOMBA_SHOVEL_ENABLE_STATUS/INFERENCE=true`) and provide `SOMBA_SHOVEL_CP_URI` to forward events to the bundled control-plane broker.
+
+### 5. Run the production worker (live Roboflow inference)
+
+With real camera RTSP URLs in `SOMBA_CAMERAS_FILE` and Roboflow credentials set, start the worker normally:
+
+```bash
+uv run --env-file deploy/.env.edge.dev python -m somba_pipeline.worker
+```
+
+The worker will:
+
+- initialise the Roboflow workflow specified by `SOMBA_ROBOFLOW_WORKFLOW_ID`
+- pull frames from each configured camera, update Prometheus metrics, and mark camera state in `/healthz`
+- emit status heartbeats on `somba.events.status` and inference envelopes on `somba.events.inference`
+- surface camera status, FPS, and worker version on the diagnostics gateway homepage
+
+Watch RabbitMQ’s management UI (or a consumer bound to the exchanges) to confirm `inference.edge-<id>.<camera>` routing keys carry real detections with normalised `bbox_xywh_norm` values.
+
+### Further reading
+
+The detailed step-by-step specification and progress reports live under `.ai/plans/somba_manual_deploy/`.
 
 ## Additional Notes
 
