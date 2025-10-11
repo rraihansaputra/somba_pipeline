@@ -8,7 +8,7 @@
 - Ensured `PublishError` failures now update metrics and surface structured logs so outages are visible in `/metrics` and operator logs.
 
 ## Demo Notes
-- `uv run --env-file deploy/.env.edge.dev python -m somba_pipeline.worker --smoke-publish` publishes a heartbeat, per-camera status, and inference payloads to RabbitMQ (requires broker reachable at `SOMBA_AMQP_HOST`).
+- `uv run --env-file deploy/.env.edge.dev python scripts/verify_smoke_publish.py` spins up a temporary queue, replays the smoke publish flow, and asserts each message matches the frozen schema.
 - Metrics counters `somba_amqp_publish_total{exchange="status|inference",result="ok|fail"}` increase as the smoke test executes or encounters failures.
 
 ## Follow-ups
@@ -17,7 +17,7 @@
 
 ## Verification
 - `docker compose -f deploy/docker-compose.edge.yml up -d rabbitmq rabbitmq-init` boots RabbitMQ and declares the exchanges/user.
-- `uv run ... --smoke-publish` (with local RabbitMQ credentials) publishes heartbeat, per-camera status, and inference events; logs confirm routing keys and metrics increment.
+- `uv run ... scripts/verify_smoke_publish.py` (with local RabbitMQ credentials) publishes messages and validates them against the schema contract.
 - Stack was torn down with `docker compose -f deploy/docker-compose.edge.yml down` after the test.
 
 ```bash
@@ -41,7 +41,7 @@ SOMBA_AMQP_TLS=false \
 SOMBA_SHOVEL_ENABLE_STATUS=false \
 SOMBA_SHOVEL_ENABLE_INFERENCE=false \
 SOMBA_SHOVEL_RECONNECT_MS=5000 \
-uv run python -m somba_pipeline.worker --smoke-publish
+uv run python scripts/verify_smoke_publish.py
 
 docker compose -f deploy/docker-compose.edge.yml down
 rm deploy/.env.edge

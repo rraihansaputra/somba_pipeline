@@ -264,7 +264,7 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 
 **Demo**
 
-* Bring up the local broker (see Step 3) and run the smoke publish command; confirm routing keys and payloads via the RabbitMQ management UI or `rabbitmqadmin`.
+* Bring up the local broker (see Step 3) and run `scripts/verify_smoke_publish.py` with the same environment variables – the helper script replays `--smoke-publish` and asserts the emitted payloads match the frozen schema. Optionally inspect the RabbitMQ management UI for routing key confirmation.
 
 ---
 
