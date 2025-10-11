@@ -1,74 +1,82 @@
-# Somba Pipeline Phase 2
+# SOMBA Pipeline (Manual Deploy Track)
 
-Phase 2 Production Worker implementation with motion detection, zones, and zone attribution.
+This repository hosts the edge worker for the “manual config, Roboflow-only” deployment track. It contains the worker runtime, frozen AMQP contract, verification helpers, and the Docker assets required to spin up the local edge stack.
 
-## Features
+## Repository Layout
 
-- **Motion-Gated Inference**: Skip inference when no motion detected in included zones
-- **Zone Attribution**: Assign detections to zones with precedence rules
-- **Production Worker**: Multi-camera shard processing with RabbitMQ and Prometheus
-- **Schema v2 Events**: Detection and status events with zone metadata
-- **Mock Control Plane**: For testing lease operations and camera configs
+| Path | Purpose |
+| - | - |
+| `somba_pipeline/` | Worker code (configuration loader, worker entrypoint, events publisher, metrics/health helpers). |
+| `deploy/` | Docker Compose stack for RabbitMQ, init container, worker, and gateway. |
+| `examples/` | Sample manual configuration (`cameras.yaml`). |
+| `docs/contracts/amqp.md` | Authoritative copy of the frozen AMQP contract (exchanges, routing keys, envelopes). |
+| `scripts/verify_smoke_publish.py` | Contract-aware smoke test that validates published messages against the schema. |
+| `.ai/plans/somba_manual_deploy/` | Implementation plan, step reports, and specification addenda for this track. |
 
-## Architecture
+## Prerequisites
 
-- **Motion Detection**: Per-camera motion detection with configurable thresholds
-- **Zone System**: Include/exclude zones with priority-based assignment
-- **Event Publishing**: RabbitMQ integration for detections and status
-- **Metrics**: Prometheus metrics on port 9108
-- **Health Endpoints**: HTTP endpoints for health checks and graceful shutdown
+- Python 3.11 with [uv](https://github.com/astral-sh/uv) for dependency management.
+- Docker Desktop (or compatible) for running the local RabbitMQ stack.
+- Access to Roboflow credentials (workspace, workflow, API key) when exercising live inference (not required for the synthetic smoke test).
 
-## Quick Start
+Install dependencies once:
 
-1. Install dependencies:
 ```bash
 uv sync
 ```
 
-2. Run mock control plane:
+## Working Through the Manual Deploy Steps
+
+### 1. Parameterise Roboflow configuration (`--dry-config`)
+
+Copy the sample environment file and update the Roboflow fields as needed:
+
 ```bash
-uv run mock-control-plane
+cp .env.edge.example .env.edge.dev
+# edit .env.edge.dev with your secrets / overrides
 ```
 
-3. Start production worker:
+Validate that the worker picks up the environment variables and fails fast when required values are missing:
+
 ```bash
-uv run production-worker config/test_shard.json
+uv run --env-file deploy/.env.edge.dev python -m somba_pipeline.worker --dry-config
 ```
 
-4. Run tests:
+You should see the “SOMBA Edge Config Report” block with your values; removing a required env should produce a clear error.
+
+### 2. Freeze and verify the AMQP contract (`scripts/verify_smoke_publish.py`)
+
+Bring up the RabbitMQ stack and run the schema-aware smoke test. The helper script binds a temporary queue, executes `--smoke-publish`, and asserts the emitted messages match `docs/contracts/amqp.md`.
+
 ```bash
-uv run pytest
+cp deploy/.env.edge.dev deploy/.env.edge
+docker compose -f deploy/docker-compose.edge.yml up -d rabbitmq rabbitmq-init
+
+SOMBA_ROBOFLOW_API_KEY=dummy SOMBA_ROBOFLOW_WORKSPACE=acme SOMBA_ROBOFLOW_WORKFLOW_ID=people-vehicle-v7 SOMBA_ROBOFLOW_API_BASE=https://api.roboflow.com SOMBA_ACCEL=auto SOMBA_CAMERAS_FILE=examples/cameras.yaml SOMBA_METRICS_PORT=9108 SOMBA_LOG_LEVEL=INFO SOMBA_AMQP_HOST=localhost SOMBA_AMQP_PORT=5672 SOMBA_AMQP_VHOST=somba_v1 SOMBA_AMQP_USERNAME=somba SOMBA_AMQP_PASSWORD=somba SOMBA_AMQP_TLS=false SOMBA_SHOVEL_ENABLE_STATUS=false SOMBA_SHOVEL_ENABLE_INFERENCE=false SOMBA_SHOVEL_RECONNECT_MS=5000 uv run python scripts/verify_smoke_publish.py
+
+docker compose -f deploy/docker-compose.edge.yml down
+rm deploy/.env.edge
 ```
 
-## Configuration
+Successful output ends with `Smoke publish events validated successfully.` The script raises assertions if any payload deviates from the frozen contract.
 
-See `config/` directory for example configurations.
+### 3. Next Steps
+
+Steps 3–6 (compose stack, metrics/health, diagnostics UI, and live inference wiring) are documented in detail in `.ai/plans/somba_manual_deploy/specification.md`. Progress reports for each step live in `.ai/plans/somba_manual_deploy/step_X_report.md`.
+
+## Additional Notes
+
+- The worker exposes `/metrics` and `/healthz` on `SOMBA_METRICS_PORT` once the full runtime is wired in Step 4.
+- Shovels default to disabled in the local compose stack; enabling them without `SOMBA_SHOVEL_CP_URI` causes the init job to fail fast (by design).
+- Refer to `docs/contracts/amqp.md` for any updates to the contract—tests and publishers must always import from `somba_pipeline.events.contracts` to avoid drift.
 
 ## Testing
 
-- Unit tests: `pytest tests/unit/`
-- Integration tests: `pytest tests/integration/`
-- All tests: `pytest`
+| Type | Command |
+| - | - |
+| Contract smoke test | `uv run python scripts/verify_smoke_publish.py` |
+| Unit tests | `uv run pytest tests/unit` |
+| Integration tests | `uv run pytest tests/integration` |
+| Full suite | `uv run pytest` |
 
-## Acceptance Criteria
-
-✅ Skip logic works when no motion in included zones
-✅ Zone mapping with precedence rules works correctly
-✅ Per-zone label filters override global filters
-✅ Schema v2 events include all required zone fields
-✅ All Prometheus metrics are exported correctly
-✅ Health endpoints respond per specification
-
-```
-# Install dependencies
-uv sync
-
-# Run mock control plane
-uv run mock-control-plane
-
-# Start production worker
-uv run production-worker config/test_shard.json
-
-# Run all tests
-python scripts/run_tests.py
-```
+Legacy Phase 2/4 scripts remain available under `scripts/` for backward compatibility with earlier tracks.
