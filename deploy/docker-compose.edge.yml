@@ -1,0 +1,108 @@
+version: "3.9"
+
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    restart: unless-stopped
+    env_file:
+      - .env.edge
+    ports:
+      - "${SOMBA_RABBITMQ_PORT:-5672}:5672"
+      - "${SOMBA_RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_MANAGEMENT_USER:-guest}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_MANAGEMENT_PASSWORD:-guest}"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    networks:
+      - somba-edge
+
+  rabbitmq-init:
+    build:
+      context: ./rabbitmq-init
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    env_file:
+      - .env.edge
+    environment:
+      RABBITMQ_MANAGEMENT_URL: "http://rabbitmq:15672"
+      RABBITMQ_MANAGEMENT_USER: "${RABBITMQ_MANAGEMENT_USER:-guest}"
+      RABBITMQ_MANAGEMENT_PASSWORD: "${RABBITMQ_MANAGEMENT_PASSWORD:-guest}"
+      SOMBA_AMQP_HOST: rabbitmq
+      SOMBA_AMQP_PORT: "5672"
+      SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST:-somba_v1}"
+      SOMBA_AMQP_USERNAME: "${SOMBA_AMQP_USERNAME:-somba}"
+      SOMBA_AMQP_PASSWORD: "${SOMBA_AMQP_PASSWORD:-somba}"
+      SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS:-false}"
+      STATUS_EXCHANGE: "somba.events.status"
+      INFERENCE_EXCHANGE: "somba.events.inference"
+      SOMBA_SHOVEL_ENABLE_STATUS: "${SOMBA_SHOVEL_ENABLE_STATUS:-false}"
+      SOMBA_SHOVEL_ENABLE_INFERENCE: "${SOMBA_SHOVEL_ENABLE_INFERENCE:-false}"
+      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI:-}"
+      SOMBA_SHOVEL_RECONNECT_MS: "${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
+    networks:
+      - somba-edge
+    restart: on-failure
+
+  somba_worker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "somba_pipeline.worker"]
+    env_file:
+      - .env.edge
+    environment:
+      SOMBA_AMQP_HOST: rabbitmq
+      SOMBA_AMQP_PORT: "5672"
+      SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
+    volumes:
+      - "${SOMBA_CAMERAS_FILE:-../examples/cameras.yaml}:/etc/somba/cameras.yaml:ro"
+      - somba-state:/var/lib/somba
+    depends_on:
+      rabbitmq-init:
+        condition: service_completed_successfully
+    ports:
+      - "${SOMBA_METRICS_PORT:-9108}:${SOMBA_METRICS_PORT:-9108}"
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
+  edge_gateway:
+    build:
+      context: ../../edge_gateway/gatewayd
+    env_file:
+      - .env.edge
+    environment:
+      GATEWAYD_HOST: "0.0.0.0"
+      GATEWAYD_PORT: "${EDGE_GATEWAY_PORT:-7010}"
+      EDGE_WORKER_METRICS_URL: "http://somba_worker:${SOMBA_METRICS_PORT:-9108}/metrics"
+      EDGE_WORKER_HEALTH_URL: "http://somba_worker:${SOMBA_METRICS_PORT:-9108}/healthz"
+      EDGE_RABBITMQ_UI_URL: "http://rabbitmq:15672"
+      SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
+    depends_on:
+      somba_worker:
+        condition: service_started
+    ports:
+      - "${EDGE_GATEWAY_PORT:-7010}:${EDGE_GATEWAY_PORT:-7010}"
+    volumes:
+      - edge-gateway-state:/var/lib/edge-gateway
+      - "${SOMBA_CAMERAS_FILE:-../examples/cameras.yaml}:/etc/somba/cameras.yaml:ro"
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
+volumes:
+  rabbitmq-data:
+  somba-state:
+  edge-gateway-state:
+
+networks:
+  somba-edge:
+    driver: bridge

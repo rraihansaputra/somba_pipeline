@@ -1,0 +1,12 @@
+edge_id: edge-6a3d
+cameras:
+  - camera_uuid: cam-front-door
+    name: Front Door
+    rtsp: rtsp://user:pass@192.168.1.10:554/stream1
+    zones:
+      - door
+  - camera_uuid: cam-garage
+    name: Garage
+    rtsp: rtsp://user:pass@192.168.1.11:554/stream1
+    zones:
+      - driveway
