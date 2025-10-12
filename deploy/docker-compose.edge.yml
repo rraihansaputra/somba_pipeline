@@ -222,6 +222,40 @@ sys.exit(main())
       - somba-edge
     restart: unless-stopped
 
+  somba_upload:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "somba_pipeline.upload_service"]
+    env_file:
+      - .env.edge
+    environment:
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
+      SOMBA_INDEX_DB: "${SOMBA_INDEX_DB:-/var/lib/somba-edge/segment_index.db}"
+      SOMBA_LOG_LEVEL: "${SOMBA_LOG_LEVEL:-INFO}"
+      SOMBA_UPLOAD_METRICS_PORT: "${SOMBA_UPLOAD_METRICS_PORT:-9111}"
+      SOMBA_UPLOAD_ENABLED: "${SOMBA_UPLOAD_ENABLED:-true}"
+      SOMBA_UPLOAD_CONCURRENCY: "${SOMBA_UPLOAD_CONCURRENCY:-1}"
+      SOMBA_UPLOAD_BWLIMIT: "${SOMBA_UPLOAD_BWLIMIT:-}"
+      SOMBA_UPLOAD_DEST: "${SOMBA_UPLOAD_DEST:-s3:somba-raw}"
+      SOMBA_UPLOAD_PREFIX: "${SOMBA_UPLOAD_PREFIX:-edge/\${SOMBA_EDGE_ID}}"
+      SOMBA_UPLOAD_VERIFY: "${SOMBA_UPLOAD_VERIFY:-etag}"
+      SOMBA_UPLOAD_RETRY_MAX: "${SOMBA_UPLOAD_RETRY_MAX:-0}"
+      SOMBA_UPLOAD_RETRY_BACKOFF_S: "${SOMBA_UPLOAD_RETRY_BACKOFF_S:-5}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-indexer:/var/lib/somba-edge
+    ports:
+      - "${SOMBA_UPLOAD_METRICS_PORT:-9111}:${SOMBA_UPLOAD_METRICS_PORT:-9111}"
+    depends_on:
+      somba_indexer:
+        condition: service_started
+      rabbitmq-init:
+        condition: service_completed_successfully
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
   somba_worker:
     build:
       context: ..

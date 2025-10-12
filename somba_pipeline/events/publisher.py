@@ -14,6 +14,7 @@ from .contracts import (
     INFERENCE_EXCHANGE,
     SCHEMA_VERSION,
     STATUS_EXCHANGE,
+    VIDEO_EXCHANGE,
 )
 
 LOG = logging.getLogger("somba.events.publisher")
@@ -35,6 +36,7 @@ class AmqpPublisher:
         self._channel: Optional[AbstractChannel] = None
         self._status_exchange: Optional[AbstractExchange] = None
         self._inference_exchange: Optional[AbstractExchange] = None
+        self._video_exchange: Optional[AbstractExchange] = None
 
     @property
     def is_connected(self) -> bool:
@@ -81,6 +83,11 @@ class AmqpPublisher:
                 ExchangeType.TOPIC,
                 durable=True,
             )
+            self._video_exchange = await self._channel.declare_exchange(
+                VIDEO_EXCHANGE,
+                ExchangeType.TOPIC,
+                durable=True,
+            )
         except Exception as exc:  # pragma: no cover - connection failures are environment
             raise PublishError(f"Failed to connect to RabbitMQ: {exc}") from exc
 
@@ -93,6 +100,7 @@ class AmqpPublisher:
         self._connection = None
         self._status_exchange = None
         self._inference_exchange = None
+        self._video_exchange = None
 
     async def publish_status(self, routing_key: str, body: Dict[str, Any]) -> None:
         headers = {
@@ -110,6 +118,16 @@ class AmqpPublisher:
             "camera_uuid": camera_uuid,
         }
         await self._publish(self._inference_exchange, routing_key, body, headers)
+
+    async def publish_video_event(
+        self, routing_key: str, body: Dict[str, Any], camera_uuid: str
+    ) -> None:
+        headers = {
+            "schema_version": SCHEMA_VERSION,
+            "edge_id": self._config.edge_id,
+            "camera_uuid": camera_uuid,
+        }
+        await self._publish(self._video_exchange, routing_key, body, headers)
 
     async def _publish(
         self,
