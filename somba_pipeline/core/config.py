@@ -116,9 +116,29 @@ def _load_cameras_file(path: Path) -> Dict[str, Any]:
     for entry in cameras:
         if not isinstance(entry, dict):
             raise ConfigError("Each camera entry must be a mapping")
-        for field in ("camera_uuid", "rtsp"):
-            if not entry.get(field):
-                raise ConfigError(f"Camera entry missing required field '{field}'")
+
+        # Check for camera_uuid
+        if not entry.get("camera_uuid"):
+            raise ConfigError("Camera entry missing required field 'camera_uuid'")
+
+        # Check for RTSP URLs - support both legacy and new format
+        has_main_sub = entry.get("main_rtsp") and entry.get("sub_rtsp")
+        has_legacy = entry.get("rtsp")
+
+        if not (has_main_sub or has_legacy):
+            raise ConfigError(
+                "Camera entry missing required RTSP URLs - either 'rtsp' (legacy) or both 'main_rtsp' and 'sub_rtsp' (new format)"
+            )
+
+        # Normalize to main/sub format for backward compatibility
+        if has_legacy and not has_main_sub:
+            LOG.warning(
+                "Camera %s uses legacy 'rtsp' field - will be used for both main and sub streams. "
+                "Consider upgrading to 'main_rtsp' and 'sub_rtsp' for better quality control.",
+                entry.get("camera_uuid")
+            )
+            entry["main_rtsp"] = entry["rtsp"]
+            entry["sub_rtsp"] = entry["rtsp"]
 
         uuid = entry["camera_uuid"]
         if not re.fullmatch(r"[A-Za-z0-9._-]+", uuid):

@@ -2756,6 +2756,7 @@ dependencies = [
     { name = "pynvml" },
     { name = "pytest-cov" },
     { name = "python-multipart" },
+    { name = "pyyaml" },
     { name = "ulid-py" },
 ]
 
@@ -2783,6 +2784,7 @@ requires-dist = [
     { name = "pynvml", specifier = ">=12.535.162" },
     { name = "pytest-cov", specifier = ">=6.2.1" },
     { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "ulid-py", specifier = ">=1.1.0" },
 ]
 

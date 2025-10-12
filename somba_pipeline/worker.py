@@ -206,7 +206,27 @@ class EdgeWorker:
         if self._pipeline is not None or not self._enable_pipeline:
             return
 
-        video_sources = [camera.get("rtsp") for camera in self.config.cameras.cameras]
+        # Build go2rtc sub stream URLs for inference
+        # Worker should only use go2rtc sub streams, not direct camera RTSP
+        video_sources = []
+        for camera in self.config.cameras.cameras:
+            camera_uuid = camera["camera_uuid"]
+            sub_rtsp = camera.get("sub_rtsp")
+
+            if sub_rtsp and not sub_rtsp.startswith("rtsp://127.0.0.1:"):
+                # Reject direct RTSP access - require go2rtc proxy
+                LOG.error(
+                    "Camera %s has direct RTSP URL instead of go2rtc stream: %s. "
+                    "Worker requires go2rtc sub streams (e.g., rtsp://127.0.0.1:8554/%s_sub)",
+                    camera_uuid, sub_rtsp, camera_uuid
+                )
+                self.health.set_roboflow(False, f"camera {camera_uuid} requires go2rtc proxy")
+                return
+
+            if sub_rtsp:
+                video_sources.append(sub_rtsp)
+            else:
+                LOG.warning("Camera %s missing sub_rtsp URL, skipping", camera_uuid)
         if not video_sources:
             LOG.warning("No cameras configured; pipeline will remain disabled")
             self.health.set_roboflow(False, "no cameras configured")
