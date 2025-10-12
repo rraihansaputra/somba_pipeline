@@ -198,6 +198,30 @@ sys.exit(main())
       - somba-edge
     restart: unless-stopped
 
+  somba_indexer:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "somba_pipeline.segment_indexer_service"]
+    env_file:
+      - .env.edge
+    environment:
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
+      SOMBA_INDEX_DB: "${SOMBA_INDEX_DB:-/var/lib/somba-edge/segment_index.db}"
+      SOMBA_LOG_LEVEL: "${SOMBA_LOG_LEVEL:-INFO}"
+      SOMBA_INDEXER_METRICS_PORT: "${SOMBA_INDEXER_METRICS_PORT:-9110}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-indexer:/var/lib/somba-edge
+    ports:
+      - "${SOMBA_INDEXER_METRICS_PORT:-9110}:${SOMBA_INDEXER_METRICS_PORT:-9110}"
+    depends_on:
+      somba_recorder:
+        condition: service_started
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
   somba_worker:
     build:
       context: ..
@@ -255,6 +279,7 @@ volumes:
   edge-gateway-state:
   go2rtc-config:
   somba-recordings:
+  somba-indexer:
 
 networks:
   somba-edge:
