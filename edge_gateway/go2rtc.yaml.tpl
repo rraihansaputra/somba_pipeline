@@ -17,13 +17,11 @@ streams:
     - {{ camera.sub_rtsp }}
 {% endfor %}
 
-# Optional recording configuration (can be overridden by go2rtc API)
-{% if enable_go2rtc_recording | default(false) %}
+# Recording configuration - fixed-length segments from main streams
 record:
 {% for camera in cameras %}
   {{ camera.camera_uuid }}_main:
     format: mp4
-    segment: 60
+    segment: {{ SOMBA_RECORD_SEGMENT_S | default(60) }}
     path: /var/lib/somba-edge/recordings/{{ camera.camera_uuid }}/%Y/%m/%d/{{ camera.camera_uuid }}_%Y%m%dT%H%M.mp4
 {% endfor %}
-{% endif %}

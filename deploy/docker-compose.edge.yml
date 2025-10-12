@@ -15,8 +15,12 @@ sys.exit(main())
       "
     env_file:
       - .env.edge
+    environment:
+      SOMBA_RECORD_SEGMENT_S: "${SOMBA_RECORD_SEGMENT_S:-60}"
+      SOMBA_RECORD_FORMAT: "${SOMBA_RECORD_FORMAT:-mp4}"
+      SOMBA_RECORD_TIMEZONE: "${SOMBA_RECORD_TIMEZONE:-UTC}"
     volumes:
-      - "${SOMBA_CAMERAS_FILE:-../examples/cameras.yaml}:/etc/somba/cameras.yaml:ro"
+      - "${SOMBA_CAMERAS_FILE:-../test_cameras.yaml}:/etc/somba/cameras.yaml:ro"
       - ./edge_gateway/go2rtc.yaml.tpl:/templates/go2rtc.yaml.tpl:ro
       - go2rtc-config:/config
     networks:
@@ -30,7 +34,7 @@ sys.exit(main())
     env_file:
       - .env.edge
     environment:
-      TZ: "UTC"
+      TZ: "${SOMBA_RECORD_TIMEZONE:-UTC}"
     ports:
       - "${SOMBA_G2RTC_API_PORT:-1984}:1984"
     volumes:
@@ -44,11 +48,28 @@ sys.exit(main())
     depends_on:
       go2rtc-init:
         condition: service_completed_successfully
+      recordings-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:1984/api/info"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+  recordings-init:
+    image: alpine:latest
+    command: >
+      sh -c "
+        echo 'Initializing recordings directory structure...';
+        mkdir -p /var/lib/somba-edge/recordings;
+        chmod 755 /var/lib/somba-edge/recordings;
+        echo 'Recordings directory ready';
+      "
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+    networks:
+      - somba-edge
+    restart: on-failure
 
   rabbitmq:
     image: rabbitmq:3.13-management
@@ -154,6 +175,29 @@ sys.exit(main())
       - somba-edge
     restart: on-failure
 
+  somba_recorder:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "somba_pipeline.recorder_service"]
+    env_file:
+      - .env.edge
+    environment:
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
+      SOMBA_RECORD_SEGMENT_S: "${SOMBA_RECORD_SEGMENT_S:-60}"
+      SOMBA_LOG_LEVEL: "${SOMBA_LOG_LEVEL:-INFO}"
+      SOMBA_RECORDER_METRICS_PORT: "${SOMBA_RECORDER_METRICS_PORT:-9109}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+    ports:
+      - "${SOMBA_RECORDER_METRICS_PORT:-9109}:${SOMBA_RECORDER_METRICS_PORT:-9109}"
+    depends_on:
+      go2rtc:
+        condition: service_healthy
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
   somba_worker:
     build:
       context: ..
@@ -167,7 +211,7 @@ sys.exit(main())
       SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
       SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT:-1984}"
     volumes:
-      - "${SOMBA_CAMERAS_FILE:-../examples/cameras.yaml}:/etc/somba/cameras.yaml:ro"
+      - "${SOMBA_CAMERAS_FILE:-../test_cameras.yaml}:/etc/somba/cameras.yaml:ro"
       - somba-state:/var/lib/somba
     depends_on:
       rabbitmq-init:

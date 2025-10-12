@@ -12,6 +12,7 @@ Usage:
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -90,7 +91,7 @@ def render_go2rtc_config(cameras_config: Dict[str, Any], template_path: Path) ->
     # Add environment variable defaults
     template.globals.update({
         'SOMBA_G2RTC_API_PORT': '1984',
-        'enable_go2rtc_recording': False,
+        'SOMBA_RECORD_SEGMENT_S': '60',
     })
 
     return template.render(
@@ -124,6 +125,24 @@ def render_simple_template(cameras_config: Dict[str, Any]) -> str:
             f"    - {main_rtsp}",
             f"  {camera_uuid}_sub:",
             f"    - {sub_rtsp}",
+        ])
+
+    # Add recording configuration
+    lines.extend([
+        "",
+        "# Recording configuration - fixed-length segments from main streams",
+        "record:",
+    ])
+
+    segment_duration = os.getenv("SOMBA_RECORD_SEGMENT_S", "60")
+
+    for camera in cameras:
+        camera_uuid = camera["camera_uuid"]
+        lines.extend([
+            f"  {camera_uuid}_main:",
+            f"    format: mp4",
+            f"    segment: {segment_duration}",
+            f"    path: /var/lib/somba-edge/recordings/{camera_uuid}/%Y/%m/%d/{camera_uuid}_%Y%m%dT%H%M.mp4",
         ])
 
     return "\n".join(lines) + "\n"
