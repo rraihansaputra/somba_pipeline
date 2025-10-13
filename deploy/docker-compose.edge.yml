@@ -188,6 +188,47 @@ sys.exit(main())
       - somba-edge
     restart: on-failure
 
+  cp_video_consumer:
+    build:
+      context: ..
+      dockerfile: cp/video_consumer/Dockerfile
+    env_file:
+      - .env.edge
+    environment:
+      AMQP_HOST: "${CP_RABBITMQ_HOST:-cp-rabbitmq}"
+      AMQP_PORT: "5672"
+      AMQP_VHOST: "${SOMBA_AMQP_VHOST:-somba_v1}"
+      AMQP_USERNAME: "${CP_SOMBA_AMQP_USERNAME:-cp_somba}"
+      AMQP_PASSWORD: "${CP_SOMBA_AMQP_PASSWORD:-somba}"
+      AMQP_TLS: "false"
+      VIDEO_EXCHANGE: "somba.video"
+      VIDEO_ROUTING_KEY: "${CP_VIDEO_ROUTING_KEY:-video.segment.uploaded.#}"
+      SEGMENT_DB_PATH: "${CP_VIDEO_SEGMENT_DB_PATH:-/var/lib/cp-video-consumer/video_segments.db}"
+      S3_ENDPOINT: "${CP_S3_ENDPOINT:-http://minio:9000}"
+      S3_REGION: "${CP_S3_REGION:-us-east-1}"
+      S3_BUCKET: "${CP_S3_BUCKET:-somba-raw}"
+      S3_ACCESS_KEY: "${CP_S3_ACCESS_KEY:-minio}"
+      S3_SECRET_KEY: "${CP_S3_SECRET_KEY:-minio123}"
+      S3_USE_SSL: "${CP_S3_USE_SSL:-false}"
+      S3_FORCE_PATH_STYLE: "${CP_S3_FORCE_PATH_STYLE:-true}"
+    volumes:
+      - cp-video-consumer:/var/lib/cp-video-consumer
+    depends_on:
+      cp_rabbitmq:
+        condition: service_healthy
+    ports:
+      - "${CP_VIDEO_CONSUMER_PORT:-8081}:8080"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://127.0.0.1:8080/healthz
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
   somba_recorder:
     build:
       context: ..
@@ -336,6 +377,7 @@ sys.exit(main())
 volumes:
   rabbitmq-data:
   cp-rabbitmq-data:
+  cp-video-consumer:
   somba-state:
   edge-gateway-state:
   go2rtc-config:

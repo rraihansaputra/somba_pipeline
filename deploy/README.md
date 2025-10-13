@@ -17,6 +17,7 @@ This stack brings up the edge worker, RabbitMQ (with management UI and shovels),
 3. Provide an `rclone` config for uploads:
    - Edit `secrets/rclone.conf` (or point `SOMBA_RCLONE_CONFIG` in `.env.edge` to another file).
    - The bundled example targets a demo MinIO endpoint; replace credentials/endpoint before real deployments.
+4. Populate the control-plane storage credentials in `.env.edge` (`CP_S3_*`) so the CP video consumer can presign uploaded segments.
 
 ## Running
 
@@ -32,6 +33,7 @@ Services:
 - `edge_gateway` — diagnostics UI on `http://localhost:${EDGE_GATEWAY_PORT:-7010}`.
 - `cp_rabbitmq` — local stand-in for the Control Plane broker, management UI on `http://localhost:${CP_RABBITMQ_MANAGEMENT_PORT:-25672}`.
 - `cp_rabbitmq-init` — declares the vhost/user/exchanges on the CP broker so shovels can land successfully.
+- `cp_video_consumer` — subscribes to `video.segment.uploaded` events, persists metadata, and exposes `/presign` on `http://localhost:${CP_VIDEO_CONSUMER_PORT:-8081}`.
 
 Shovels are disabled by default. Set `SOMBA_SHOVEL_ENABLE_STATUS=true` or `SOMBA_SHOVEL_ENABLE_INFERENCE=true` **and** provide `SOMBA_SHOVEL_CP_URI` to forward events to the control plane.
 
@@ -42,6 +44,7 @@ Shovels are disabled by default. Set `SOMBA_SHOVEL_ENABLE_STATUS=true` or `SOMBA
 - Smoke publish with metrics/health demo: `docker compose -f docker-compose.edge.yml run --rm somba_worker python -m somba_pipeline.worker --smoke-publish --smoke-hold-seconds 20` (curl the worker container on `${SOMBA_METRICS_PORT}` while it holds the port open).
 - Diagnostics dashboard: browse to `http://localhost:${EDGE_GATEWAY_PORT:-7010}` for camera status, health summaries, and quick links to the worker metrics and RabbitMQ UI.
 - RabbitMQ bootstrap verification: `docker compose -f docker-compose.edge.yml logs rabbitmq-init` should end with “RabbitMQ initialization complete.” and the management UI lists `somba.events.status`, `somba.events.inference`, and `somba.video` as durable topic exchanges. The queues `video.upload.requests` (with DLX `video.upload.dlq`) should also be present when `VIDEO_DECLARE_UPLOAD_QUEUE=true`.
+- CP consumer check: `curl http://localhost:${CP_VIDEO_CONSUMER_PORT:-8081}/healthz` should report `amqp_connected: true`; `curl 'http://localhost:${CP_VIDEO_CONSUMER_PORT:-8081}/presign?key=test&ttl=120'` returns a presigned URL when `CP_S3_*` are correctly configured.
 - Shovel forwarding check:
   1. Ensure `.env.edge` has `SOMBA_SHOVEL_ENABLE_STATUS=true` and `SOMBA_SHOVEL_ENABLE_INFERENCE=true`. The example file points the shovels at the bundled `cp_rabbitmq`.
   2. Run the smoke publish command above.
