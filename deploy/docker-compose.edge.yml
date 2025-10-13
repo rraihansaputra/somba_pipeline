@@ -143,6 +143,15 @@ sys.exit(main())
       SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS:-false}"
       STATUS_EXCHANGE: "somba.events.status"
       INFERENCE_EXCHANGE: "somba.events.inference"
+      VIDEO_EXCHANGE: "somba.video"
+      VIDEO_UPLOAD_QUEUE: "video.upload.requests"
+      VIDEO_UPLOAD_DLQ: "video.upload.dlq"
+      VIDEO_UPLOAD_ROUTING_KEY: "video.upload.request"
+      VIDEO_DLQ_ROUTING_KEY: "video.upload.dead"
+      VIDEO_UPLOAD_TTL_MS: "${VIDEO_UPLOAD_TTL_MS:-604800000}"
+      VIDEO_DECLARE_UPLOAD_QUEUE: "${VIDEO_DECLARE_UPLOAD_QUEUE:-true}"
+      SOMBA_SHOVEL_ENABLE_VIDEO: "${SOMBA_SHOVEL_ENABLE_VIDEO:-false}"
+      VIDEO_SHOVEL_ROUTING_KEY: "${VIDEO_SHOVEL_ROUTING_KEY:-video.#}"
     networks:
       - somba-edge
     restart: on-failure
@@ -167,10 +176,14 @@ sys.exit(main())
       SOMBA_AMQP_TLS: "false"
       STATUS_EXCHANGE: "somba.events.status"
       INFERENCE_EXCHANGE: "somba.events.inference"
+      VIDEO_EXCHANGE: "somba.video"
+      VIDEO_DECLARE_UPLOAD_QUEUE: "false"
       SOMBA_SHOVEL_ENABLE_STATUS: "false"
       SOMBA_SHOVEL_ENABLE_INFERENCE: "false"
+      SOMBA_SHOVEL_ENABLE_VIDEO: "false"
       SOMBA_SHOVEL_CP_URI: ""
       SOMBA_SHOVEL_RECONNECT_MS: "${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
+      VIDEO_SHOVEL_ROUTING_KEY: "${VIDEO_SHOVEL_ROUTING_KEY:-video.#}"
     networks:
       - somba-edge
     restart: on-failure

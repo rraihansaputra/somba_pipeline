@@ -26,11 +26,20 @@ SOMBA_AMQP_TLS="$(lower "${SOMBA_AMQP_TLS:-false}")"
 
 STATUS_EXCHANGE="${STATUS_EXCHANGE:-somba.events.status}"
 INFERENCE_EXCHANGE="${INFERENCE_EXCHANGE:-somba.events.inference}"
+VIDEO_EXCHANGE="${VIDEO_EXCHANGE:-somba.video}"
+VIDEO_UPLOAD_QUEUE="${VIDEO_UPLOAD_QUEUE:-video.upload.requests}"
+VIDEO_UPLOAD_DLQ="${VIDEO_UPLOAD_DLQ:-video.upload.dlq}"
+VIDEO_UPLOAD_ROUTING_KEY="${VIDEO_UPLOAD_ROUTING_KEY:-video.upload.request}"
+VIDEO_DLQ_ROUTING_KEY="${VIDEO_DLQ_ROUTING_KEY:-video.upload.dead}"
+VIDEO_UPLOAD_TTL_MS="${VIDEO_UPLOAD_TTL_MS:-604800000}"
+VIDEO_DECLARE_UPLOAD_QUEUE="$(lower "${VIDEO_DECLARE_UPLOAD_QUEUE:-true}")"
 
 SOMBA_SHOVEL_ENABLE_STATUS="$(lower "${SOMBA_SHOVEL_ENABLE_STATUS:-false}")"
 SOMBA_SHOVEL_ENABLE_INFERENCE="$(lower "${SOMBA_SHOVEL_ENABLE_INFERENCE:-false}")"
+SOMBA_SHOVEL_ENABLE_VIDEO="$(lower "${SOMBA_SHOVEL_ENABLE_VIDEO:-false}")"
 SOMBA_SHOVEL_CP_URI="${SOMBA_SHOVEL_CP_URI:-}"
 SOMBA_SHOVEL_RECONNECT_MS="${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
+VIDEO_SHOVEL_ROUTING_KEY="${VIDEO_SHOVEL_ROUTING_KEY:-video.#}"
 
 AUTH="${RABBITMQ_MANAGEMENT_USER}:${RABBITMQ_MANAGEMENT_PASSWORD}"
 EDGE_SCHEME="amqp"
@@ -80,11 +89,41 @@ curl_put() {
         --data "$payload" >/dev/null
 }
 
+curl_post() {
+    path=$1
+    payload=$2
+    curl -sS -u "$AUTH" \
+        -H "content-type: application/json" \
+        -X POST \
+        "${RABBITMQ_MANAGEMENT_URL}${path}" \
+        --data "$payload" >/dev/null
+}
+
 declare_exchange() {
     name=$1
     payload='{"type":"topic","durable":true,"auto_delete":false,"internal":false,"arguments":{}}'
     curl_put "/api/exchanges/${VHOST_ENC}/${name}" "$payload"
     log "Declared exchange ${name}"
+}
+
+declare_queue() {
+    name=$1
+    arguments=$2
+    name_enc=$(encode "$name")
+    payload=$(printf '{"auto_delete":false,"durable":true,"arguments":%s}' "$arguments")
+    curl_put "/api/queues/${VHOST_ENC}/${name_enc}" "$payload"
+    log "Declared queue ${name}"
+}
+
+bind_queue() {
+    queue=$1
+    exchange=$2
+    routing_key=$3
+    queue_enc=$(encode "$queue")
+    exchange_enc=$(encode "$exchange")
+    payload=$(printf '{"routing_key":"%s","arguments":{}}' "$routing_key")
+    curl_post "/api/bindings/${VHOST_ENC}/e/${exchange_enc}/q/${queue_enc}" "$payload"
+    log "Bound queue ${queue} -> ${exchange} (rk=${routing_key})"
 }
 
 declare_shovel() {
@@ -115,6 +154,24 @@ curl_put "/api/permissions/${VHOST_ENC}/${USER_ENC}" "$perm_payload"
 
 declare_exchange "$STATUS_EXCHANGE"
 declare_exchange "$INFERENCE_EXCHANGE"
+declare_exchange "$VIDEO_EXCHANGE"
+
+if [ "$VIDEO_DECLARE_UPLOAD_QUEUE" = "true" ]; then
+    request_arguments=$(printf '{"x-dead-letter-exchange":"%s","x-dead-letter-routing-key":"%s"' \
+        "$VIDEO_EXCHANGE" "$VIDEO_DLQ_ROUTING_KEY")
+    if printf '%s' "$VIDEO_UPLOAD_TTL_MS" | grep -Eq '^[0-9]+$' && [ "$VIDEO_UPLOAD_TTL_MS" -gt 0 ]; then
+        request_arguments=$(printf '%s,"x-message-ttl":%s' "$request_arguments" "$VIDEO_UPLOAD_TTL_MS")
+    fi
+    request_arguments="${request_arguments}}"
+
+    declare_queue "$VIDEO_UPLOAD_QUEUE" "$request_arguments"
+    declare_queue "$VIDEO_UPLOAD_DLQ" "{}"
+
+    bind_queue "$VIDEO_UPLOAD_QUEUE" "$VIDEO_EXCHANGE" "$VIDEO_UPLOAD_ROUTING_KEY"
+    bind_queue "$VIDEO_UPLOAD_DLQ" "$VIDEO_EXCHANGE" "$VIDEO_DLQ_ROUTING_KEY"
+else
+    log "Skipping video upload queue bootstrap (VIDEO_DECLARE_UPLOAD_QUEUE=${VIDEO_DECLARE_UPLOAD_QUEUE})"
+fi
 
 if [ "$SOMBA_SHOVEL_ENABLE_STATUS" = "true" ]; then
     declare_shovel "somba.status" "$STATUS_EXCHANGE" "status.#"
@@ -126,6 +183,12 @@ if [ "$SOMBA_SHOVEL_ENABLE_INFERENCE" = "true" ]; then
     declare_shovel "somba.inference" "$INFERENCE_EXCHANGE" "inference.#"
 else
     log "Inference shovel disabled via SOMBA_SHOVEL_ENABLE_INFERENCE"
+fi
+
+if [ "$SOMBA_SHOVEL_ENABLE_VIDEO" = "true" ]; then
+    declare_shovel "somba.video" "$VIDEO_EXCHANGE" "$VIDEO_SHOVEL_ROUTING_KEY"
+else
+    log "Video shovel disabled via SOMBA_SHOVEL_ENABLE_VIDEO"
 fi
 
 log "RabbitMQ initialization complete."
