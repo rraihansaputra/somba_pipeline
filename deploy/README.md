@@ -14,6 +14,9 @@ This stack brings up the edge worker, RabbitMQ (with management UI and shovels),
    Fill in `SOMBA_ROBOFLOW_API_KEY`, optional `SOMBA_SHOVEL_CP_URI`, and adjust any ports as needed.
 
 2. Provide a cameras configuration file. The default mounting expects `../examples/cameras.yaml`, or set `SOMBA_CAMERAS_FILE` in `.env.edge`.
+3. Provide an `rclone` config for uploads:
+   - Edit `secrets/rclone.conf` (or point `SOMBA_RCLONE_CONFIG` in `.env.edge` to another file).
+   - The bundled example targets a demo MinIO endpoint; replace credentials/endpoint before real deployments.
 
 ## Running
 

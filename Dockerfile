@@ -2,6 +2,7 @@ FROM python:3.11-slim
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
+    ca-certificates \
     curl \
     build-essential \
     libcurl4-openssl-dev \
@@ -13,6 +14,8 @@ RUN apt-get update && apt-get install -y \
     libgthread-2.0-0 \
     libgl1 \
     libglx-mesa0 \
+    rclone \
+    && rclone version \
     && rm -rf /var/lib/apt/lists/*
 
 # Create app directory

@@ -245,9 +245,11 @@ sys.exit(main())
       SOMBA_UPLOAD_VERIFY: "${SOMBA_UPLOAD_VERIFY:-etag}"
       SOMBA_UPLOAD_RETRY_MAX: "${SOMBA_UPLOAD_RETRY_MAX:-0}"
       SOMBA_UPLOAD_RETRY_BACKOFF_S: "${SOMBA_UPLOAD_RETRY_BACKOFF_S:-5}"
+      RCLONE_CONFIG: "${SOMBA_RCLONE_CONFIG_PATH:-/etc/rclone/rclone.conf}"
     volumes:
       - somba-recordings:/var/lib/somba-edge/recordings
       - somba-indexer:/var/lib/somba-edge
+      - ${SOMBA_RCLONE_CONFIG:-./secrets/rclone.conf}:/etc/rclone/rclone.conf:ro
     ports:
       - "${SOMBA_UPLOAD_METRICS_PORT:-9111}:${SOMBA_UPLOAD_METRICS_PORT:-9111}"
     depends_on:
@@ -255,6 +257,15 @@ sys.exit(main())
         condition: service_started
       rabbitmq-init:
         condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          rclone version >/dev/null 2>&1 &&
+          curl -fsS http://127.0.0.1:${SOMBA_UPLOAD_METRICS_PORT:-9111}/healthz
+      interval: 30s
+      timeout: 5s
+      retries: 3
     networks:
       - somba-edge
     restart: unless-stopped
