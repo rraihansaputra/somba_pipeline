@@ -255,6 +255,33 @@ sys.exit(main())
       - somba-edge
     restart: unless-stopped
 
+  somba_retention:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "somba_pipeline.retention_service"]
+    env_file:
+      - .env.edge
+    environment:
+      SOMBA_RETENTION_SCAN_ROOT: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
+      SOMBA_RETENTION_MAX_AGE_H: "${SOMBA_RETENTION_MAX_AGE_H:-72}"
+      SOMBA_RETENTION_MAX_SIZE_GB: "${SOMBA_RETENTION_MAX_SIZE_GB:-0}"
+      SOMBA_RETENTION_MAX_SIZE_PERCENT: "${SOMBA_RETENTION_MAX_SIZE_PERCENT:-80}"
+      SOMBA_RETENTION_RUN_INTERVAL_S: "${SOMBA_RETENTION_RUN_INTERVAL_S:-60}"
+      SOMBA_RETENTION_FINALIZATION_GRACE_S: "${SOMBA_RETENTION_FINALIZATION_GRACE_S:-30}"
+      SOMBA_RETENTION_RED_THRESHOLD_PERCENT: "${SOMBA_RETENTION_RED_THRESHOLD_PERCENT:-85}"
+      SOMBA_RETENTION_METRICS_PORT: "${SOMBA_RETENTION_METRICS_PORT:-9112}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+    ports:
+      - "${SOMBA_RETENTION_METRICS_PORT:-9112}:${SOMBA_RETENTION_METRICS_PORT:-9112}"
+    depends_on:
+      somba_recorder:
+        condition: service_started
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
   somba_indexer:
     build:
       context: ..
