@@ -48,6 +48,7 @@ class RecorderService:
             web.get("/api/recorder/status", self.recording_status_handler),
             web.get("/api/recorder/stats", self.recording_stats_handler),
             web.get("/api/recorder/cameras/{camera_uuid}", self.camera_stats_handler),
+            web.get("/api/recorder/gc", self.gc_status_handler),
         ])
 
     async def health_handler(self, request: web.Request) -> web.Response:
@@ -135,6 +136,11 @@ class RecorderService:
             "disk_usage_percent": round(stats.disk_usage_percent, 1),
         })
 
+    async def gc_status_handler(self, request: web.Request) -> web.Response:
+        """Garbage collection status endpoint."""
+        gc_status = self.monitor.get_gc_status()
+        return web.json_response(gc_status)
+
     async def start(self) -> None:
         """Start the recorder service."""
         # Start monitoring in background
@@ -181,6 +187,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Expected segment duration in seconds",
     )
     parser.add_argument(
+        "--gc-retention-hours",
+        type=int,
+        default=72,
+        help="Garbage collection retention period in hours (0 to disable)",
+    )
+    parser.add_argument(
+        "--gc-retention-size-gb",
+        type=int,
+        default=20,
+        help="Garbage collection size limit in GB per camera (0 to disable)",
+    )
+    parser.add_argument(
+        "--gc-interval-seconds",
+        type=int,
+        default=3600,
+        help="Garbage collection run interval in seconds",
+    )
+    parser.add_argument(
         "--metrics-port",
         type=int,
         default=9109,
@@ -205,18 +229,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     _configure_logging(args.log_level)
 
+    # Override with environment variables if set
+    segment_duration = int(os.getenv("SOMBA_RECORD_SEGMENT_S", args.segment_duration))
+    gc_retention_hours = int(os.getenv("SOMBA_RECORD_RETENTION_H", args.gc_retention_hours))
+    gc_retention_size_gb = int(os.getenv("SOMBA_RECORD_RETENTION_SIZE_GB", args.gc_retention_size_gb))
+    gc_interval_seconds = int(os.getenv("SOMBA_RECORD_GC_INTERVAL_S", args.gc_interval_seconds))
+
     # Ensure recordings directory exists
     args.record_dir.mkdir(parents=True, exist_ok=True)
 
     LOG.info("Starting SOMBA recorder service")
     LOG.info("Recordings directory: %s", args.record_dir)
     LOG.info("Metrics port: %d", args.metrics_port)
+    LOG.info("Segment duration: %ds", segment_duration)
+    LOG.info("GC retention: %dh or %dGB, interval: %ds", gc_retention_hours, gc_retention_size_gb, gc_interval_seconds)
 
     # Create and start the monitor
     monitor = RecordingMonitor(
         record_dir=args.record_dir,
-        segment_duration_seconds=args.segment_duration,
+        segment_duration_seconds=segment_duration,
         watch_interval_seconds=args.watch_interval,
+        gc_retention_hours=gc_retention_hours,
+        gc_retention_size_gb=gc_retention_size_gb,
+        gc_interval_seconds=gc_interval_seconds,
     )
 
     # Create and start the service
