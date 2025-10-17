@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -221,13 +222,13 @@ Examples:
     parser.add_argument(
         "--record-dir",
         type=Path,
-        default=Path("/var/lib/somba-edge/recordings"),
+        default=Path(os.getenv("SOMBA_RECORD_DIR", "/var/lib/somba-edge/recordings")),
         help="Recordings directory",
     )
     parser.add_argument(
         "--db-path",
         type=Path,
-        default=Path("/var/lib/somba-edge/segment_index.db"),
+        default=Path(os.getenv("SOMBA_INDEX_DB", "/var/lib/somba-edge/segment_index.db")),
         help="SQLite database path",
     )
     parser.add_argument(

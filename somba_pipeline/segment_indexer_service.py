@@ -129,12 +129,19 @@ class SegmentIndexerService:
 
         segments = self.indexer.list_segments(camera_uuid, limit, offset)
 
+        # Convert Path objects to strings for JSON serialization
+        json_segments = []
+        for segment in segments:
+            json_segment = dict(segment)
+            json_segment["file_path"] = str(segment["file_path"])
+            json_segments.append(json_segment)
+
         return web.json_response({
-            "segments": segments,
+            "segments": json_segments,
             "camera_filter": camera_uuid,
             "limit": limit,
             "offset": offset,
-            "total_count": len(segments),
+            "total_count": len(json_segments),
         })
 
     async def get_segment_handler(self, request: web.Request) -> web.Response:
@@ -254,19 +261,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--record-dir",
         type=Path,
-        default=Path("/var/lib/somba-edge/recordings"),
+        default=Path(os.getenv("SOMBA_RECORD_DIR", "/var/lib/somba-edge/recordings")),
         help="Recordings directory to index",
     )
     parser.add_argument(
         "--db-path",
         type=Path,
-        default=Path("/var/lib/somba-edge/segment_index.db"),
+        default=Path(os.getenv("SOMBA_INDEX_DB", "/var/lib/somba-edge/segment_index.db")),
         help="SQLite database path",
     )
     parser.add_argument(
         "--metrics-port",
         type=int,
-        default=9110,
+        default=int(os.getenv("SOMBA_INDEXER_METRICS_PORT", "9110")),
         help="Port for metrics and health endpoints",
     )
     parser.add_argument(

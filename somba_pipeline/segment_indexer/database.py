@@ -124,9 +124,13 @@ class SegmentDatabase:
             finally:
                 conn.close()
 
-    def get_segment(self, camera_uuid: str, start_minute_utc: datetime) -> Optional[Dict]:
+    def get_segment(self, camera_uuid: str, start_minute_utc) -> Optional[Dict]:
         """Get a specific segment by camera and start minute."""
-        start_minute_str = start_minute_utc.strftime("%Y-%m-%dT%H:%M:00Z")
+        # Handle both datetime and string inputs
+        if isinstance(start_minute_utc, str):
+            start_minute_str = start_minute_utc
+        else:
+            start_minute_str = start_minute_utc.strftime("%Y-%m-%dT%H:%M:00Z")
 
         with self._lock:
             conn = sqlite3.connect(self.db_path)
@@ -142,8 +146,8 @@ class SegmentDatabase:
                 if row:
                     return {
                         "camera_uuid": row[0],
-                        "start_minute_utc": row[1],
-                        "file_path": Path(row[2]),
+                        "start_minute_utc": datetime.fromisoformat(row[1].replace("Z", "+00:00")),
+                        "file_path": row[2],  # Keep as string for JSON compatibility
                         "file_size_bytes": row[3],
                         "sha256_hash": row[4],
                         "duration_seconds": row[5],
@@ -216,7 +220,7 @@ class SegmentDatabase:
                     results.append({
                         "camera_uuid": row[0],
                         "start_minute_utc": row[1],
-                        "file_path": Path(row[2]),
+                        "file_path": row[2],  # Keep as string for JSON compatibility
                         "file_size_bytes": row[3],
                         "sha256_hash": row[4],
                         "duration_seconds": row[5],
