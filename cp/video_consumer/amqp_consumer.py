@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional
 import aio_pika
 from aio_pika import ExchangeType, Message
 
-from .db import SegmentStore, build_segment_record
+from db import SegmentStore, build_segment_record
 
 LOG = logging.getLogger("cp.video_consumer.amqp")
 

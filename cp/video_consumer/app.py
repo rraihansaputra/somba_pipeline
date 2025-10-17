@@ -11,9 +11,9 @@ from typing import Any, Dict
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from .amqp_consumer import AmqpVideoConsumer
-from .db import SegmentStore
-from .storage import StorageClient
+from amqp_consumer import AmqpVideoConsumer
+from db import SegmentStore
+from storage import StorageClient
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
