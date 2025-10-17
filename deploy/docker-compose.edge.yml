@@ -5,14 +5,16 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    command: >
-      bash -c "
-        python3 -c \"
-import sys; sys.path.append('somba_pipeline')
-from edge_gateway.scripts.render_go2rtc_config import main
-sys.exit(main())
-\" --input /etc/somba/cameras.yaml --output /config/go2rtc.yaml --template /templates/go2rtc.yaml.tpl
-      "
+    user: "0:0"
+    command:
+      - python
+      - /render_go2rtc_config.py
+      - --input
+      - /etc/somba/cameras.yaml
+      - --output
+      - /config/go2rtc.yaml
+      - --template
+      - /templates/go2rtc.yaml.tpl
     env_file:
       - .env.edge
     environment:
@@ -20,15 +22,17 @@ sys.exit(main())
       SOMBA_RECORD_FORMAT: "${SOMBA_RECORD_FORMAT:-mp4}"
       SOMBA_RECORD_TIMEZONE: "${SOMBA_RECORD_TIMEZONE:-UTC}"
     volumes:
-      - "${SOMBA_CAMERAS_FILE:-../test_cameras.yaml}:/etc/somba/cameras.yaml:ro"
+      - "${SOMBA_CAMERAS_FILE:-./cameras.remote.demo.yaml}:/etc/somba/cameras.yaml:ro"
       - ./edge_gateway/go2rtc.yaml.tpl:/templates/go2rtc.yaml.tpl:ro
       - go2rtc-config:/config
+      - ../edge_gateway/scripts/render_go2rtc_config.py:/render_go2rtc_config.py:ro
     networks:
       - somba-edge
     restart: on-failure
-
   go2rtc:
-    image: alexxa/go2rtc:latest
+    build:
+      context: .
+      dockerfile: go2rtc/Dockerfile
     hostname: "${SOMBA_G2RTC_HOST:-go2rtc}"
     restart: unless-stopped
     env_file:
@@ -37,10 +41,12 @@ sys.exit(main())
       TZ: "${SOMBA_RECORD_TIMEZONE:-UTC}"
     ports:
       - "${SOMBA_G2RTC_API_PORT:-1984}:1984"
+      - "8554:8554"
     volumes:
-      - go2rtc-config:/config/go2rtc.yaml:ro
+      - go2rtc-config:/config:ro
       - somba-recordings:/var/lib/somba-edge/recordings
-    command: ["-config", "/config/go2rtc.yaml"]
+      - ../test_video.mp4:/var/lib/somba-edge/test_video.mp4:ro
+    command: ["go2rtc", "-config", "/config/go2rtc.yaml"]
     networks:
       somba-edge:
         aliases:
@@ -51,7 +57,7 @@ sys.exit(main())
       recordings-init:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:1984/api/info"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:1984/api"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -121,6 +127,46 @@ sys.exit(main())
         aliases:
           - "${CP_RABBITMQ_HOST:-cp-rabbitmq}"
 
+  minio:
+    image: minio/minio:RELEASE.2024-09-22T00-33-43Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9000/minio/health/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - somba-edge
+    restart: unless-stopped
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing local/${CP_S3_BUCKET:-somba-raw}
+        mc anonymous set download local/${CP_S3_BUCKET:-somba-raw}
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+      CP_S3_BUCKET: "${CP_S3_BUCKET:-somba-raw}"
+    networks:
+      - somba-edge
+    restart: "no"
+
   rabbitmq-init:
     build:
       context: ./rabbitmq-init
@@ -150,7 +196,11 @@ sys.exit(main())
       VIDEO_DLQ_ROUTING_KEY: "video.upload.dead"
       VIDEO_UPLOAD_TTL_MS: "${VIDEO_UPLOAD_TTL_MS:-604800000}"
       VIDEO_DECLARE_UPLOAD_QUEUE: "${VIDEO_DECLARE_UPLOAD_QUEUE:-true}"
+      SOMBA_SHOVEL_ENABLE_STATUS: "${SOMBA_SHOVEL_ENABLE_STATUS:-false}"
+      SOMBA_SHOVEL_ENABLE_INFERENCE: "${SOMBA_SHOVEL_ENABLE_INFERENCE:-false}"
       SOMBA_SHOVEL_ENABLE_VIDEO: "${SOMBA_SHOVEL_ENABLE_VIDEO:-false}"
+      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI:-}"
+      SOMBA_SHOVEL_RECONNECT_MS: "${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
       VIDEO_SHOVEL_ROUTING_KEY: "${VIDEO_SHOVEL_ROUTING_KEY:-video.#}"
     networks:
       - somba-edge
@@ -162,6 +212,8 @@ sys.exit(main())
     depends_on:
       cp_rabbitmq:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     env_file:
       - .env.edge
     environment:
@@ -234,6 +286,7 @@ sys.exit(main())
       context: ..
       dockerfile: Dockerfile
     command: ["python", "-m", "somba_pipeline.recorder_service"]
+    user: "0:0"
     env_file:
       - .env.edge
     environment:
@@ -260,6 +313,7 @@ sys.exit(main())
       context: ..
       dockerfile: Dockerfile
     command: ["python", "-m", "somba_pipeline.retention_service"]
+    user: "0:0"
     env_file:
       - .env.edge
     environment:
@@ -287,6 +341,7 @@ sys.exit(main())
       context: ..
       dockerfile: Dockerfile
     command: ["python", "-m", "somba_pipeline.segment_indexer_service"]
+    user: "0:0"
     env_file:
       - .env.edge
     environment:
@@ -311,6 +366,7 @@ sys.exit(main())
       context: ..
       dockerfile: Dockerfile
     command: ["python", "-m", "somba_pipeline.upload_service"]
+    user: "0:0"
     env_file:
       - .env.edge
     environment:
@@ -322,21 +378,25 @@ sys.exit(main())
       SOMBA_UPLOAD_CONCURRENCY: "${SOMBA_UPLOAD_CONCURRENCY:-1}"
       SOMBA_UPLOAD_BWLIMIT: "${SOMBA_UPLOAD_BWLIMIT:-}"
       SOMBA_UPLOAD_DEST: "${SOMBA_UPLOAD_DEST:-s3:somba-raw}"
-      SOMBA_UPLOAD_PREFIX: "${SOMBA_UPLOAD_PREFIX:-edge/\${SOMBA_EDGE_ID}}"
+      SOMBA_UPLOAD_PREFIX: "${SOMBA_UPLOAD_PREFIX:-edge/edge-loop-demo}"
       SOMBA_UPLOAD_VERIFY: "${SOMBA_UPLOAD_VERIFY:-etag}"
       SOMBA_UPLOAD_RETRY_MAX: "${SOMBA_UPLOAD_RETRY_MAX:-0}"
       SOMBA_UPLOAD_RETRY_BACKOFF_S: "${SOMBA_UPLOAD_RETRY_BACKOFF_S:-5}"
       RCLONE_CONFIG: "${SOMBA_RCLONE_CONFIG_PATH:-/etc/rclone/rclone.conf}"
+      SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
     volumes:
       - somba-recordings:/var/lib/somba-edge/recordings
       - somba-indexer:/var/lib/somba-edge
       - ${SOMBA_RCLONE_CONFIG:-./secrets/rclone.conf}:/etc/rclone/rclone.conf:ro
+      - "${SOMBA_CAMERAS_FILE:-./cameras.remote.demo.yaml}:/etc/somba/cameras.yaml:ro"
     ports:
       - "${SOMBA_UPLOAD_METRICS_PORT:-9111}:${SOMBA_UPLOAD_METRICS_PORT:-9111}"
     depends_on:
       somba_indexer:
         condition: service_started
       rabbitmq-init:
+        condition: service_completed_successfully
+      minio-init:
         condition: service_completed_successfully
     healthcheck:
       test:
@@ -356,6 +416,7 @@ sys.exit(main())
       context: ..
       dockerfile: Dockerfile
     command: ["python", "-m", "somba_pipeline.worker"]
+    user: "0:0"
     env_file:
       - .env.edge
     environment:
@@ -364,7 +425,7 @@ sys.exit(main())
       SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
       SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT:-1984}"
     volumes:
-      - "${SOMBA_CAMERAS_FILE:-../test_cameras.yaml}:/etc/somba/cameras.yaml:ro"
+      - "${SOMBA_CAMERAS_FILE:-./cameras.remote.demo.yaml}:/etc/somba/cameras.yaml:ro"
       - somba-state:/var/lib/somba
     depends_on:
       rabbitmq-init:
@@ -404,6 +465,7 @@ sys.exit(main())
 volumes:
   rabbitmq-data:
   cp-rabbitmq-data:
+  minio-data:
   cp-video-consumer:
   somba-state:
   edge-gateway-state:
