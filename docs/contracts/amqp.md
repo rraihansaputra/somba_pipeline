@@ -1,4 +1,6 @@
-# SOMBA Edge AMQP Contract (Frozen)
+# SOMBA Edge AMQP Contract
+
+> **Implementation Status:** This document reflects the actual implementation in `somba_pipeline/schemas.py` (v2) and `somba_pipeline/events/contracts.py` (v1 constants). There is a version mismatch between the constants file and the schemas that needs to be resolved.
 
 ## 4.1 Environment Variables (authoritative names)
 
@@ -47,33 +49,47 @@
 
 ## 4.2 RabbitMQ naming (exchanges, types, durability)
 
-All exchanges are **durable topic exchanges**:
+All exchanges are **durable topic exchanges** (from `events/contracts.py`):
 
 * **Status exchange:** `somba.events.status`
 * **Inference exchange:** `somba.events.inference`
+* **Video exchange:** `somba.video` (for upload events)
 
 No auto-delete. The worker only **publishes**; no bindings are required locally (shovel reads from exchanges directly).
 
 ## 4.3 Routing keys (exact strings)
 
-* **Edge heartbeat/lifecycle:**  
-  `status.edge.<edge_id>`  
+All routing keys are defined in `events/contracts.py`:
+
+* **Edge heartbeat/lifecycle:**
+  `status.edge.<edge_id>`
   Examples: `status.edge.edge-6a3d`
 
-* **Per-camera status:**  
-  `status.camera.<edge_id>.<camera_uuid>`  
+* **Per-camera status:**
+  `status.camera.<edge_id>.<camera_uuid>`
   Examples: `status.camera.edge-6a3d.cam-front-door`
 
-* **Per-camera inference:**  
-  `inference.<edge_id>.<camera_uuid>`  
+* **Per-camera inference:**
+  `inference.<edge_id>.<camera_uuid>`
   Examples: `inference.edge-6a3d.cam-front-door`
+
+* **Video segment uploaded:**
+  `video.segment.uploaded.<edge_id>.<camera_uuid>`
+  Examples: `video.segment.uploaded.edge-6a3d.cam-front-door`
+
+* **Upload request (queue routing):**
+  `video.upload.request.<edge_id>.<camera_uuid>`
+  Examples: `video.upload.request.edge-6a3d.cam-front-door`
 
 > `edge_id` and `camera_uuid` must be URL-safe (`[a-zA-Z0-9._-]`).
 
 ## 4.4 Message envelopes (JSON, UTF-8)
 
-### Status — `somba.events.status` (routing keys per above)
+> **Version Mismatch Notice:** The `events/contracts.py` file defines `SCHEMA_VERSION: "v1"` but the actual schemas in `schemas.py` use `schema_version: 2`. The v2 schemas below reflect the current implementation.
 
+### Status Events — `somba.events.status` (routing keys per above)
+
+**Legacy v1 Format (for reference):**
 ```json
 {
   "schema_version": "v1",
@@ -104,12 +120,34 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 }
 ```
 
-* **Required fields:** `schema_version`, `ts_utc`, `edge.edge_id`, `pipeline.roboflow.workflow_id`, at least one `cameras[]` entry.
-* `state` values: `up|down|connecting|error`.
-* **Edge heartbeat** SHOULD contain a compact `cameras[]` slice (no more than 20 items; if more, send periodic per-camera status messages in addition to the heartbeat).
+**Current v2 Implementation (schemas.py):**
+```json
+{
+  "type": "stream.status",
+  "state": "STREAMING",
+  "camera_uuid": "cam-front-door",
+  "runner_id": "runner-test-001",
+  "shard_id": "shard-0",
+  "fps": 9.7,
+  "last_frame_ts": "2025-10-11T09:00:00Z",
+  "last_frame_age_s": 0.15,
+  "zones_stats": {
+    "frames_skipped_motion": 5,
+    "frames_processed": 95,
+    "objects_published": 12,
+    "objects_dropped_by_filters": 3,
+    "per_zone": {
+      "1": { "objects": 8, "dropped": 2 },
+      "2": { "objects": 4, "dropped": 1 }
+    }
+  },
+  "ts": "2025-10-11T09:00:00Z"
+}
+```
 
-### Inference — `somba.events.inference` (routing keys per above)
+### Inference/Detection Events — `somba.events.inference` (routing keys per above)
 
+**Legacy v1 Format (for reference):**
 ```json
 {
   "schema_version": "v1",
@@ -130,12 +168,71 @@ No auto-delete. The worker only **publishes**; no bindings are required locally 
 }
 ```
 
-* **Required fields:** `schema_version`, `ts_utc`, `edge_id`, `camera_uuid`, `detections[]`.
-* **BBox convention:** `bbox_xywh_norm` is **top-left (x,y)** plus width/height, **normalized 0..1** against frame `w`,`h`. (This is frozen.)
-* **Batching:** multiple detections per frame in one message. Avoid images/blobs in v1.
+**Current v2 Implementation (schemas.py):**
+```json
+{
+  "schema_version": 2,
+  "event_id": "01J9R5A...",
+  "ts_ns": 1726200000000000000,
+  "tenant_id": "tenant-01",
+  "site_id": "site-A",
+  "camera_uuid": "cam-001",
+  "model": {
+    "id": "coco/11",
+    "adapter": "roboflow-inference-pipeline"
+  },
+  "frame": {
+    "w": 1280,
+    "h": 720,
+    "seq": 1234,
+    "fps": 10.0,
+    "skipped_by_motion": false
+  },
+  "zones_config": {
+    "zone_version": "sha256-...",
+    "zone_test": "center",
+    "iou_threshold": 0.1
+  },
+  "objects": [
+    {
+      "label": "person",
+      "score": 0.83,
+      "bbox_xywh": [100, 200, 50, 140],
+      "primary_zone_id": 1,
+      "zones_hit": [1],
+      "zone_membership": {
+        "1": { "center_in": true, "iou": 0.85 }
+      },
+      "filtered": false
+    }
+  ]
+}
+```
+
+### Error Events — `somba.events.status` (routing key: `stream.error.{tenant}.{site}.{camera}`)
+
+```json
+{
+  "type": "stream.error",
+  "camera_uuid": "cam-001",
+  "runner_id": "runner-test-001",
+  "code": "RTSP_CONNECT_FAIL",
+  "detail": "connection refused",
+  "retry_in_ms": 8000,
+  "ts": "2025-10-11T09:00:05Z"
+}
+```
 
 **Message properties (AMQP)**
 
 * `content_type: application/json`
 * `delivery_mode: 2` (persistent)
-* Headers: `schema_version=v1`, `edge_id`, `camera_uuid` (for inference only)
+* Headers: `schema_version=2`, `tenant_id`, `site_id`, `camera_uuid` (for inference only)
+
+**Key Changes in v2:**
+* Timestamps: `ts_ns` (nanoseconds since epoch) instead of `ts_utc` (RFC3339)
+* Required fields: `tenant_id`, `site_id` added
+* Bounding boxes: `bbox_xywh` (pixel coordinates) instead of `bbox_xywh_norm`
+* Zone support: Full zone attribution, filtering, and membership information
+* Model information: Explicit model metadata
+* Event tracking: `event_id` (ULID) for deduplication

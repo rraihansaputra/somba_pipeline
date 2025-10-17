@@ -1,5 +1,7 @@
 # SOMBA Video Events Contract
 
+> **Implementation Status:** This document reflects the actual implementation in `somba_pipeline/upload/producer.py`, `somba_pipeline/upload/worker.py`, and `somba_pipeline/events/contracts.py`.
+
 This document defines the AMQP contracts for video segment upload events in the SOMBA edge pipeline.
 
 ## Exchange
@@ -13,12 +15,14 @@ This document defines the AMQP contracts for video segment upload events in the 
 ## Routing Keys
 
 ### Upload Request Events
-- **Pattern**: `video.upload.request.{edge_id}.{camera_uuid}`
+- **Pattern**: `video.upload.request` (to queue)
 - **Usage**: Internal upload requests (producer → uploader queue)
+- **Implementation**: Published to `somba.video` exchange, routed to `video.upload.requests` queue
 
 ### Upload Success Events
 - **Pattern**: `video.segment.uploaded.{edge_id}.{camera_uuid}`
 - **Usage**: Edge → CP (after successful upload)
+- **Implementation**: Published to `somba.video` exchange with edge/camera-specific routing key
 
 ## Message Schemas
 
@@ -80,10 +84,31 @@ This document defines the AMQP contracts for video segment upload events in the 
 
 ## Integration Flow
 
-1. **Inference Event** → Upload Producer processes detection
-2. **Upload Producer** → Calculates covering minutes → Enqueues to `video.upload.requests`
-3. **Upload Worker** → Consumes from queue → Uploads with rclone → Emits success event
-4. **Upload Success** → Published to `somba.video` exchange → Forwarded to CP
+1. **Inference Event** → Upload Producer processes detection (from `somba_pipeline/upload/producer.py`)
+2. **Upload Producer** → Calculates covering minutes → Enqueues to `video.upload.requests` queue
+3. **Upload Worker** → Consumes from queue → Uploads with rclone → Emits success event (from `somba_pipeline/upload/worker.py`)
+4. **Upload Success** → Published to `somba.video` exchange → Forwarded to CP via shovel
+
+## Implementation Details
+
+**Upload Producer Logic:**
+- Processes inference events with 2-minute windows (±1 minute from detection)
+- Normalizes to minute boundaries for segment alignment
+- Deduplicates by camera+minute to prevent duplicate uploads
+- Uses `schema_version: "v1"` for upload requests
+
+**Upload Worker Logic:**
+- Integrates with SegmentIndexer to resolve file paths
+- Checks remote existence before upload (idempotency)
+- Uses rclone with configurable bandwidth limits and retry logic
+- Emits success events with SHA256 verification when possible
+- Generates S3 keys following frozen contract format
+
+**Error Handling:**
+- Missing segments: Logged and skipped
+- Upload failures: Exponential backoff retry (configurable)
+- Network issues: Automatic reconnection
+- rclone failures: Detailed error logging and retry
 
 ## Environment Variables
 
