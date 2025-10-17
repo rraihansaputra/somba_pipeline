@@ -14,10 +14,12 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 from aiohttp import web
 
 from .recorder.monitor import RecordingMonitor
+from .recorder.ffmpeg_recorder import MultiCameraFfmpegRecorder
 from .core import load_edge_config
 
 LOG = logging.getLogger("somba.recorder_service")
@@ -33,9 +35,16 @@ def _configure_logging(level: str) -> None:
 class RecorderService:
     """HTTP service for recording monitoring and diagnostics."""
 
-    def __init__(self, record_dir: Path, monitor: RecordingMonitor, metrics_port: int):
+    def __init__(
+        self,
+        record_dir: Path,
+        monitor: RecordingMonitor,
+        ffmpeg_recorder: Optional[MultiCameraFfmpegRecorder],
+        metrics_port: int
+    ):
         self.record_dir = record_dir
         self.monitor = monitor
+        self.ffmpeg_recorder = ffmpeg_recorder
         self.metrics_port = metrics_port
         self.app = web.Application()
         self._setup_routes()
@@ -53,7 +62,13 @@ class RecorderService:
 
     async def health_handler(self, request: web.Request) -> web.Response:
         """Health check endpoint."""
-        healthy = self.monitor.is_healthy()
+        monitor_healthy = self.monitor.is_healthy()
+        ffmpeg_healthy = (
+            self.ffmpeg_recorder is None or
+            any(not recorder._stop_event.is_set() for recorder in self.ffmpeg_recorder._recorders.values())
+        )
+
+        healthy = monitor_healthy and (self.ffmpeg_recorder is None or ffmpeg_healthy)
         status = 200 if healthy else 503
 
         health_data = {
@@ -62,6 +77,11 @@ class RecorderService:
                 "active": not self.monitor._stop_event.is_set(),
                 "recordings_dir": str(self.record_dir),
                 "dir_exists": self.record_dir.exists(),
+            },
+            "ffmpeg_recording": {
+                "enabled": self.ffmpeg_recorder is not None,
+                "active": ffmpeg_healthy if self.ffmpeg_recorder else False,
+                "cameras": len(self.ffmpeg_recorder._recorders) if self.ffmpeg_recorder else 0,
             }
         }
 
@@ -146,6 +166,14 @@ class RecorderService:
         # Start monitoring in background
         monitor_task = asyncio.create_task(self.monitor.start_monitoring(), name="recording-monitor")
 
+        # Start ffmpeg recording if enabled
+        ffmpeg_task = None
+        if self.ffmpeg_recorder:
+            ffmpeg_task = asyncio.create_task(
+                self.ffmpeg_recorder.start_all(),
+                name="ffmpeg-recording"
+            )
+
         # Start HTTP server
         runner = web.AppRunner(self.app)
         await runner.setup()
@@ -158,15 +186,24 @@ class RecorderService:
             self.record_dir,
         )
 
+        if self.ffmpeg_recorder:
+            LOG.info("FFmpeg recording enabled for %d cameras", len(self.ffmpeg_recorder._recorders))
+
         # Keep running until interrupted
         try:
-            await monitor_task
+            if ffmpeg_task:
+                await asyncio.gather(monitor_task, ffmpeg_task)
+            else:
+                await monitor_task
         except asyncio.CancelledError:
             LOG.info("Recorder service shutting down")
         finally:
             monitor_task.cancel()
+            if ffmpeg_task:
+                ffmpeg_task.cancel()
             try:
-                await monitor_task
+                if ffmpeg_task:
+                    await asyncio.gather(monitor_task, ffmpeg_task, return_exceptions=True)
             except asyncio.CancelledError:
                 pass
             await runner.cleanup()
@@ -254,10 +291,34 @@ def main(argv: Optional[list[str]] = None) -> int:
         gc_interval_seconds=gc_interval_seconds,
     )
 
+    # Load camera configuration and create ffmpeg recorder if cameras are configured
+    ffmpeg_recorder = None
+    try:
+        edge_config = load_edge_config()
+        cameras = edge_config.get("cameras", [])
+
+        if cameras:
+            go2rtc_url = os.getenv("SOMBA_G2RTC_URL", "http://localhost:1984")
+            LOG.info("Found %d cameras, enabling ffmpeg recording from go2rtc at %s", len(cameras), go2rtc_url)
+
+            ffmpeg_recorder = MultiCameraFfmpegRecorder(
+                cameras_config=cameras,
+                record_dir=args.record_dir,
+                segment_duration_seconds=segment_duration,
+                go2rtc_url=go2rtc_url,
+            )
+        else:
+            LOG.info("No cameras configured in edge config, ffmpeg recording disabled")
+
+    except Exception as exc:
+        LOG.warning("Failed to load camera configuration for ffmpeg recording: %s", exc)
+        LOG.info("Continuing with monitoring only")
+
     # Create and start the service
     service = RecorderService(
         record_dir=args.record_dir,
         monitor=monitor,
+        ffmpeg_recorder=ffmpeg_recorder,
         metrics_port=args.metrics_port,
     )
 
