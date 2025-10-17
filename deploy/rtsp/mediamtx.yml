@@ -1,0 +1,9 @@
+logLevel: info
+
+paths:
+  cam-main:
+    runOnInit: "ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -c:a aac -f rtsp rtsp://127.0.0.1:8554/cam-main"
+    runOnInitRestart: yes
+  cam-sub:
+    runOnInit: "ffmpeg -hide_banner -loglevel error -re -f lavfi -i testsrc=size=640x360:rate=15 -f lavfi -i sine=frequency=880 -c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p -c:a aac -f rtsp rtsp://127.0.0.1:8554/cam-sub"
+    runOnInitRestart: yes

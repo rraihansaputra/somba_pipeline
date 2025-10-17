@@ -34,6 +34,8 @@ dev = [
 [project.scripts]
 production-worker = "somba_pipeline.worker:main"
 mock-control-plane = "somba_pipeline.mock_cp:main"
+somba-index = "somba_pipeline.cli.somba_index:main"
+somba-indexer-service = "somba_pipeline.segment_indexer_service:main"
 
 [build-system]
 requires = ["hatchling"]

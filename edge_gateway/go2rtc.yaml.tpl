@@ -12,9 +12,9 @@ api:
 streams:
 {% for camera in cameras %}
   {{ camera.camera_uuid }}_main:
-    - {{ camera.main_rtsp }}
+    - ffmpeg:{{ camera.main_rtsp }}#video=copy#audio=copy
   {{ camera.camera_uuid }}_sub:
-    - {{ camera.sub_rtsp }}
+    - ffmpeg:{{ camera.sub_rtsp }}#video=copy#audio=none
 {% endfor %}
 
 # Recording configuration - fixed-length segments from main streams

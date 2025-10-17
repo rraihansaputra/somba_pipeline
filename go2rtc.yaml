@@ -1,0 +1,9 @@
+api:
+  listen: ":1990"
+
+rtsp:
+  listen: ":8557"
+
+streams:
+  cam-demo-1_sub:
+    - ffmpeg:/tmp/test_video.mp4

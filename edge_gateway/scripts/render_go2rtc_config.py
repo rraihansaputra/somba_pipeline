@@ -122,9 +122,9 @@ def render_simple_template(cameras_config: Dict[str, Any]) -> str:
 
         lines.extend([
             f"  {camera_uuid}_main:",
-            f"    - {main_rtsp}",
+            f"    - ffmpeg:{main_rtsp}#video=copy#audio=copy",
             f"  {camera_uuid}_sub:",
-            f"    - {sub_rtsp}",
+            f"    - ffmpeg:{sub_rtsp}#video=copy#audio=none",
         ])
 
     # Add recording configuration

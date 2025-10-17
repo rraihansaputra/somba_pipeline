@@ -1,0 +1,8 @@
+edge_id: edge-loop-demo
+cameras:
+  - camera_uuid: cam-demo-1
+    name: Demo Camera 1
+    main_rtsp: rtsp://127.0.0.1:8554/cam-demo-1_main
+    sub_rtsp: rtsp://127.0.0.1:8554/cam-demo-1_sub
+    zones:
+      - demo-zone

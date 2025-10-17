@@ -6,7 +6,7 @@ This repository hosts the edge worker for the “manual config, Roboflow-only”
 
 | Path | Purpose |
 | - | - |
-| `somba_pipeline/` | Worker code (configuration loader, worker entrypoint, events publisher, metrics/health helpers). |
+| `somba_pipeline/` | Worker code (configuration loader, worker entrypoint, events publisher, metrics/health helpers, segment indexer). |
 | `deploy/` | Docker Compose stack for RabbitMQ, init container, worker, and gateway. |
 | `examples/` | Sample manual configuration (`cameras.yaml`). |
 | `docs/contracts/amqp.md` | Authoritative copy of the frozen AMQP contract (exchanges, routing keys, envelopes). |
@@ -86,6 +86,7 @@ docker compose -f docker-compose.edge.yml up --build
 ```
 
 - Worker metrics/health: `http://localhost:${SOMBA_METRICS_PORT:-9108}`
+- Segment indexer metrics/health: `http://localhost:${SOMBA_INDEXER_METRICS_PORT:-9110}`
 - Diagnostics UI: `http://localhost:${EDGE_GATEWAY_PORT:-7010}` (shows edge ID, worker version, per-camera state, and quick links)
 - RabbitMQ management UI: `http://localhost:${SOMBA_RABBITMQ_MANAGEMENT_PORT:-15672}`
 
@@ -112,9 +113,41 @@ Watch RabbitMQ’s management UI (or a consumer bound to the exchanges) to confi
 
 The detailed step-by-step specification and progress reports live under `.ai/plans/somba_manual_deploy/`.
 
+## Segment Indexer
+
+The SOMBA pipeline includes a segment indexer service that provides real-time indexing of video segments for quick lookups and upload deduplication. See `SEGMENT_INDEXER_README.md` for detailed documentation.
+
+### CLI Usage
+
+```bash
+# List segments
+uv run somba-index ls
+
+# Get specific segment
+uv run somba-index get cam-front-door 20251012T1206
+
+# Find covering segments
+uv run somba-index covering cam-front-door 2025-10-12T12:05:00Z 2025-10-12T12:08:00Z
+
+# Show statistics
+uv run somba-index stats
+```
+
+### Service Usage
+
+```bash
+# Start indexer service
+uv run somba-indexer-service
+
+# Access health and metrics
+curl http://localhost:9110/healthz
+curl http://localhost:9110/metrics
+```
+
 ## Additional Notes
 
 - The worker exposes `/metrics` and `/healthz` on `SOMBA_METRICS_PORT` once the full runtime is wired in Step 4.
+- The segment indexer exposes `/metrics` and `/healthz` on `SOMBA_INDEXER_METRICS_PORT` (default 9110).
 - The new `--smoke-hold-seconds` flag controls how long the smoke demo keeps metrics/health online; CI helpers pass `0` to avoid the extra wait.
 - Shovels default to disabled in the local compose stack; enabling them without `SOMBA_SHOVEL_CP_URI` causes the init job to fail fast (by design).
 - Refer to `docs/contracts/amqp.md` for any updates to the contract—tests and publishers must always import from `somba_pipeline.events.contracts` to avoid drift.
