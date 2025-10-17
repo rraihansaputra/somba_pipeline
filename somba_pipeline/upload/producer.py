@@ -151,15 +151,13 @@ class UploadProducer:
             "segment_end": segment_end,
         }
 
-        # Publish to upload queue (this will be a direct queue, not topic exchange)
+        # Publish to video.upload.requests queue via soma.video exchange
         try:
-            # For now, we'll publish to the existing exchanges with a specific routing
-            # In the full implementation, this would go to a dedicated upload queue
-            routing_key = f"somba.upload.request.{self._edge_id}.{camera_uuid}"
+            # Use the correct routing key as defined in RabbitMQ init
+            routing_key = "video.upload.request"
 
-            # We need to implement a queue publisher (exchange-less)
-            # For now, using a workaround by publishing to a direct exchange
-            await self.publisher.publish_inference(routing_key, upload_request, camera_uuid)
+            # Publish to video exchange which routes to upload queue
+            await self.publisher.publish_video_event(routing_key, upload_request, camera_uuid)
 
             LOG.debug("Published upload request for %s/%s", camera_uuid, segment_start)
 
@@ -188,18 +186,44 @@ class UploadProducer:
         if self._stop_event.is_set():
             return 0
 
+        # Use the same logic as _enqueue_covering_minutes but without double-locking
         async with self._lock:
             if camera_uuid not in self._enqueued_minutes:
                 self._enqueued_minutes[camera_uuid] = set()
 
-            await self._enqueue_covering_minutes(camera_uuid, start_time, end_time)
-
-            # Count minutes that will be enqueued
+            # Calculate covering minutes (normalize to minute boundaries)
             start_minute = start_time.replace(second=0, microsecond=0)
             end_minute = end_time.replace(second=0, microsecond=0)
-            minute_count = int(((end_minute - start_minute).total_seconds() // 60) + 1)
 
-            return minute_count
+            current_minute = start_minute
+            enqueued_count = 0
+
+            while current_minute <= end_minute:
+                minute_str = current_minute.strftime("%Y-%m-%dT%H:%M:00Z")
+
+                # Check if already enqueued (deduplication)
+                if minute_str not in self._enqueued_minutes[camera_uuid]:
+                    await self._enqueue_upload_request(camera_uuid, current_minute)
+                    self._enqueued_minutes[camera_uuid].add(minute_str)
+                    enqueued_count += 1
+                    LOG.debug(
+                        "Manually enqueued upload request: %s/%s",
+                        camera_uuid,
+                        minute_str
+                    )
+
+                current_minute += timedelta(minutes=1)
+
+            if enqueued_count > 0:
+                LOG.info(
+                    "Manually enqueued %d upload request(s) for camera %s covering %s to %s",
+                    enqueued_count,
+                    camera_uuid,
+                    start_minute.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    end_minute.strftime("%Y-%m-%dT%H:%M:%SZ")
+                )
+
+            return enqueued_count
 
     def get_enqueued_minutes_count(self, camera_uuid: str) -> int:
         """Get the number of enqueued minutes for a camera."""

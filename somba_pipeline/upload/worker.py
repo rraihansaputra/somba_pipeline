@@ -113,8 +113,11 @@ class UploadWorker:
             return False
 
         try:
-            # Parse segment start time
-            segment_start = datetime.fromisoformat(segment_start_str.replace("Z", "+00:00"))
+            # Parse segment start time if it's a string
+            if isinstance(segment_start_str, str):
+                segment_start = datetime.fromisoformat(segment_start_str.replace("Z", "+00:00"))
+            else:
+                segment_start = segment_start_str
 
             # Get segment info from indexer
             segment = self.indexer.get_segment(camera_uuid, segment_start)

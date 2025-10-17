@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 from aiohttp import web
+import aio_pika
 
 from .upload.producer import UploadProducer
 from .upload.worker import UploadWorker
@@ -59,8 +62,9 @@ class UploadService:
         self.app = web.Application()
         self._setup_routes()
 
-        # AMQP subscription for inference events
-        self._amqp_task: Optional[asyncio.Task] = None
+        # AMQP subscription tasks
+        self._upload_consumer_task: Optional[asyncio.Task] = None
+        self._inference_consumer_task: Optional[asyncio.Task] = None
 
     def _setup_routes(self) -> None:
         """Setup HTTP routes for the service."""
@@ -213,8 +217,12 @@ class UploadService:
         await self.producer.start()
         await self.worker.start()
 
-        # Start AMQP subscription to inference events
-        self._amqp_task = asyncio.create_task(
+        # Start AMQP consumers
+        self._upload_consumer_task = asyncio.create_task(
+            self._consume_upload_requests(),
+            name="upload-request-consumer"
+        )
+        self._inference_consumer_task = asyncio.create_task(
             self._subscribe_to_inference_events(),
             name="inference-subscriber"
         )
@@ -229,18 +237,101 @@ class UploadService:
 
         # Keep running until interrupted
         try:
-            if self._amqp_task:
-                await self._amqp_task
+            await asyncio.gather(
+                self._upload_consumer_task,
+                self._inference_consumer_task,
+                return_exceptions=True
+            )
         except asyncio.CancelledError:
             LOG.info("Upload service shutting down")
         finally:
-            if self._amqp_task:
-                self._amqp_task.cancel()
-                try:
-                    await self._amqp_task
-                except asyncio.CancelledError:
-                    pass
+            # Cancel consumer tasks
+            for task in [self._upload_consumer_task, self._inference_consumer_task]:
+                if task and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
             await runner.cleanup()
+
+    async def _consume_upload_requests(self) -> None:
+        """
+        Consume upload requests from the video.upload.requests queue.
+        """
+        LOG.info("Starting upload request consumer")
+
+        try:
+            # Connect to RabbitMQ
+            connection = await aio_pika.connect_robust(
+                host=self.config.amqp.host,
+                port=self.config.amqp.port,
+                login=self.config.amqp.username,
+                password=self.config.amqp.password,
+                virtualhost=self.config.amqp.vhost,
+                tls=self.config.amqp.tls,
+                timeout=30
+            )
+
+            async with connection:
+                channel = await connection.channel()
+                await channel.set_qos(prefetch_count=1)
+
+                # Declare queue (ensure it exists)
+                queue = await channel.declare_queue(
+                    "video.upload.requests",
+                    durable=True
+                )
+
+                async def message_handler(message: aio_pika.IncomingMessage) -> None:
+                    """Handle individual upload request messages."""
+                    async with message.process():
+                        try:
+                            # Parse message body
+                            body = message.body.decode('utf-8')
+                            upload_request = json.loads(body)
+
+                            LOG.info(
+                                "Processing upload request: camera=%s, segment=%s",
+                                upload_request.get("camera_uuid"),
+                                upload_request.get("segment_start")
+                            )
+
+                            # Process the upload request
+                            success = await self.worker.process_upload_request(upload_request)
+
+                            if success:
+                                LOG.info(
+                                    "Upload request processed successfully: %s/%s",
+                                    upload_request.get("camera_uuid"),
+                                    upload_request.get("segment_start")
+                                )
+                            else:
+                                LOG.warning(
+                                    "Upload request processing failed: %s/%s",
+                                    upload_request.get("camera_uuid"),
+                                    upload_request.get("segment_start")
+                                )
+
+                        except json.JSONDecodeError as exc:
+                            LOG.error("Failed to decode upload request JSON: %s", exc)
+                        except Exception as exc:
+                            LOG.exception("Error processing upload request: %s", exc)
+
+                # Start consuming
+                await queue.consume(message_handler)
+                LOG.info("Upload request consumer started successfully")
+
+                # Keep consumer running
+                while not self.producer._stop_event.is_set():
+                    await asyncio.sleep(1)
+
+                LOG.info("Upload request consumer stopping")
+
+        except Exception as exc:
+            LOG.exception("Failed to start upload request consumer: %s", exc)
+            # Don't crash the service, just return
+            return
 
     async def _subscribe_to_inference_events(self) -> None:
         """
