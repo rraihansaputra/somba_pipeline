@@ -48,7 +48,7 @@ if [ "$SOMBA_AMQP_TLS" = "true" ]; then
 fi
 EDGE_URI="${EDGE_SCHEME}://${SOMBA_AMQP_USERNAME}:${SOMBA_AMQP_PASSWORD}@${SOMBA_AMQP_HOST}:${SOMBA_AMQP_PORT}/${SOMBA_AMQP_VHOST}"
 
-if [ \( "$SOMBA_SHOVEL_ENABLE_STATUS" = "true" \) ] || [ \( "$SOMBA_SHOVEL_ENABLE_INFERENCE" = "true" \) ]; then
+if [ \( "$SOMBA_SHOVEL_ENABLE_STATUS" = "true" \) ] || [ \( "$SOMBA_SHOVEL_ENABLE_INFERENCE" = "true" \) ] || [ \( "$SOMBA_SHOVEL_ENABLE_VIDEO" = "true" \) ]; then
     if [ -z "$SOMBA_SHOVEL_CP_URI" ]; then
         log "ERROR: SOMBA_SHOVEL_CP_URI must be set when shovels are enabled."
         exit 2
