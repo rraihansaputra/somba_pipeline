@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Dict, List
 
 import aio_pika
@@ -42,6 +43,27 @@ def _env(name: str, default: str | None = None) -> str:
     if value is None:
         raise RuntimeError(f"Environment variable {name} must be set for verification")
     return value
+
+
+def load_env_file(env_file: Path) -> None:
+    """Load environment variables from a .env file."""
+    if not env_file.exists():
+        print(f"Warning: Environment file {env_file} not found")
+        return
+
+    with open(env_file, 'r') as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                key, value = line.split('=', 1)
+                key = key.strip()
+                value = value.strip()
+                # Remove surrounding quotes if present
+                if value.startswith('"') and value.endswith('"'):
+                    value = value[1:-1]
+                elif value.startswith("'") and value.endswith("'"):
+                    value = value[1:-1]
+                os.environ[key] = value
 
 
 def validate_status(payload: Dict[str, Any], routing_key: str) -> None:
@@ -99,6 +121,11 @@ def validate_inference(payload: Dict[str, Any], routing_key: str) -> None:
 
 
 async def run_smoke_and_validate() -> None:
+    # Load environment variables from .env.edge file if it exists
+    script_dir = Path(__file__).parent
+    env_file = script_dir.parent / "deploy" / ".env.edge"
+    load_env_file(env_file)
+
     amqp_host = _env("SOMBA_AMQP_HOST", "localhost")
     amqp_port = int(_env("SOMBA_AMQP_PORT", "5672"))
     amqp_username = _env("SOMBA_AMQP_USERNAME", "somba")
