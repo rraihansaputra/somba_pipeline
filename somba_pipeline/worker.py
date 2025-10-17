@@ -686,12 +686,15 @@ async def _publish_smoke_messages(
     ts_utc: str,
     camera_statuses: List[Dict[str, Any]],
     heartbeat: Dict[str, Any],
+    *,
+    publisher: Optional[AmqpPublisher] = None,
 ) -> None:
     cameras = config.cameras.cameras
-    async with AmqpPublisher(config) as publisher:
+
+    async def _send_messages(pub: AmqpPublisher) -> None:
         heartbeat_routing_key = status_edge_routing_key(config.edge_id)
         try:
-            await publisher.publish_status(heartbeat_routing_key, heartbeat)
+            await pub.publish_status(heartbeat_routing_key, heartbeat)
         except PublishError:
             METRICS.record_amqp_publish(STATUS_EXCHANGE, "fail")
             LOG.exception("Failed to publish heartbeat to %s", heartbeat_routing_key)
@@ -705,7 +708,7 @@ async def _publish_smoke_messages(
             payload = dict(heartbeat)
             payload["cameras"] = [status]
             try:
-                await publisher.publish_status(routing_key, payload)
+                await pub.publish_status(routing_key, payload)
             except PublishError:
                 METRICS.record_amqp_publish(STATUS_EXCHANGE, "fail")
                 LOG.exception("Failed to publish camera status to %s", routing_key)
@@ -738,7 +741,7 @@ async def _publish_smoke_messages(
                 },
             }
             try:
-                await publisher.publish_inference(
+                await pub.publish_inference(
                     inference_route,
                     inference_payload,
                     camera_uuid=camera_uuid,
@@ -750,6 +753,13 @@ async def _publish_smoke_messages(
             else:
                 METRICS.record_amqp_publish(INFERENCE_EXCHANGE, "ok")
                 LOG.info("Published inference message to %s", inference_route)
+
+    if publisher is None:
+        async with AmqpPublisher(config) as pub:
+            await _send_messages(pub)
+    else:
+        await publisher.connect()
+        await _send_messages(publisher)
 
 
 async def _run_smoke_publish(config: EdgeConfig) -> None:
@@ -790,6 +800,55 @@ async def _run_smoke_publish_demo(config: EdgeConfig, hold_seconds: float) -> No
         await worker.stop()
 
 
+async def _run_smoke_service(config: EdgeConfig, publish_interval: float) -> None:
+    publish_interval = max(5.0, publish_interval)
+    worker = EdgeWorker(config, enable_pipeline=False)
+    await worker.start()
+    LOG.info(
+        "Smoke demo mode active; publishing synthetic envelopes every %.1fs",
+        publish_interval,
+    )
+    try:
+        while True:
+            if not worker.publisher.is_connected:
+                worker.health.set_amqp(False, "waiting for RabbitMQ connection (smoke demo)")
+                await asyncio.sleep(1.0)
+                continue
+
+            ts, camera_statuses, heartbeat = _build_smoke_payloads(config)
+            try:
+                await _publish_smoke_messages(
+                    config,
+                    ts,
+                    camera_statuses,
+                    heartbeat,
+                    publisher=worker.publisher,
+                )
+            except PublishError:
+                worker.health.set_amqp(False, "failed to publish synthetic envelopes; retrying")
+                LOG.exception("Synthetic publish failed; retrying in 3s")
+                await asyncio.sleep(3.0)
+                continue
+
+            for status in camera_statuses:
+                worker.health.set_camera_state(
+                    camera_uuid=status["camera_uuid"],
+                    state=status["state"],
+                    reason="synthetic smoke demo",
+                    last_frame_ts=status.get("last_frame_ts"),
+                    fps_in=status.get("fps_in"),
+                    fps_inferred=status.get("fps_inferred"),
+                )
+            worker.health.set_amqp(True, "amqp connected (smoke demo)")
+            await asyncio.sleep(publish_interval)
+    except asyncio.CancelledError:
+        LOG.info("Smoke demo interrupted; shutting down")
+        raise
+    finally:
+        worker.request_stop()
+        await worker.stop()
+
+
 def _configure_logging(level: str) -> None:
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
@@ -820,6 +879,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "this many seconds so they can be inspected (default: 5)"
         ),
     )
+    parser.add_argument(
+        "--smoke-demo",
+        action="store_true",
+        help="Run a persistent synthetic worker suitable for demo environments",
+    )
+    parser.add_argument(
+        "--smoke-interval",
+        type=float,
+        default=None,
+        help="Seconds between synthetic publish cycles in smoke demo mode (default: 30 or env SOMBA_SMOKE_PUBLISH_INTERVAL_S)",
+    )
     return parser.parse_args(argv)
 
 
@@ -839,12 +909,44 @@ def main(argv: Optional[List[str]] = None) -> int:
         LOG.info("Dry config validation complete; exiting as requested.")
         return 0
 
+    smoke_mode_env = os.environ.get("SOMBA_WORKER_MODE", "").strip().lower()
+    smoke_interval_env = os.environ.get("SOMBA_SMOKE_PUBLISH_INTERVAL_S")
+
+    if args.smoke_interval is not None:
+        smoke_interval = args.smoke_interval
+    elif smoke_interval_env:
+        try:
+            smoke_interval = float(smoke_interval_env)
+        except ValueError:
+            smoke_interval = 30.0
+            LOG.warning(
+                "Invalid SOMBA_SMOKE_PUBLISH_INTERVAL_S=%r; falling back to %.1fs",
+                smoke_interval_env,
+                smoke_interval,
+            )
+    else:
+        smoke_interval = 30.0
+
     if args.smoke_publish:
         LOG.info("Running smoke publish mode (hold %.1fs for diagnostics)", args.smoke_hold_seconds)
         try:
             asyncio.run(_run_smoke_publish_demo(config, args.smoke_hold_seconds))
         except Exception:
             LOG.exception("Smoke publish failed")
+            return 1
+        return 0
+
+    if args.smoke_demo or smoke_mode_env == "smoke":
+        reason = "--smoke-demo flag" if args.smoke_demo else "SOMBA_WORKER_MODE=smoke"
+        LOG.info(
+            "Starting smoke demo mode via %s (synthetic publish interval %.1fs)",
+            reason,
+            smoke_interval,
+        )
+        try:
+            asyncio.run(_run_smoke_service(config, smoke_interval))
+        except Exception:
+            LOG.exception("Smoke demo mode failed")
             return 1
         return 0
 
