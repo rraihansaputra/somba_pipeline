@@ -14,7 +14,9 @@ RUN apt-get update && apt-get install -y \
     libgthread-2.0-0 \
     libgl1 \
     libglx-mesa0 \
+    ffmpeg \
     rclone \
+    && ffmpeg -version \
     && rclone version \
     && rm -rf /var/lib/apt/lists/*
 

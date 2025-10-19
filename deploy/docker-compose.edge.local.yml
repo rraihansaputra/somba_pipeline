@@ -1,0 +1,201 @@
+version: "3.9"
+
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: "${RABBITMQ_MANAGEMENT_USER}"
+      RABBITMQ_DEFAULT_PASS: "${RABBITMQ_MANAGEMENT_PASSWORD}"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    networks: [somba-edge]
+    restart: unless-stopped
+
+  rabbitmq-init:
+    build:
+      context: ./rabbitmq-init
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_MANAGEMENT_URL: "http://rabbitmq:15672"
+      STATUS_EXCHANGE: "somba.events.status"
+      INFERENCE_EXCHANGE: "somba.events.inference"
+      VIDEO_EXCHANGE: "somba.video"
+      VIDEO_UPLOAD_QUEUE: "video.upload.requests"
+      VIDEO_UPLOAD_DLQ: "video.upload.dlq"
+      VIDEO_UPLOAD_ROUTING_KEY: "video.upload.request"
+      VIDEO_DLQ_ROUTING_KEY: "video.upload.dead"
+      VIDEO_UPLOAD_TTL_MS: "${VIDEO_UPLOAD_TTL_MS:-604800000}"
+      VIDEO_DECLARE_UPLOAD_QUEUE: "true"
+      SOMBA_SHOVEL_ENABLE_STATUS: "${SOMBA_SHOVEL_ENABLE_STATUS}"
+      SOMBA_SHOVEL_ENABLE_INFERENCE: "${SOMBA_SHOVEL_ENABLE_INFERENCE}"
+      SOMBA_SHOVEL_ENABLE_VIDEO: "${SOMBA_SHOVEL_ENABLE_VIDEO}"
+      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI}"
+      SOMBA_SHOVEL_RECONNECT_MS: "${SOMBA_SHOVEL_RECONNECT_MS}"
+    networks: [somba-edge]
+    restart: on-failure
+
+  somba_recorder:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["python", "-m", "somba_pipeline.recorder_service"]
+    user: "0:0"
+    environment:
+      SOMBA_RECORD_TIMEZONE: "${SOMBA_RECORD_TIMEZONE}"
+      SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT}"
+      SOMBA_G2RTC_HOST: "${SOMBA_G2RTC_HOST}"
+      SOMBA_AMQP_HOST: "${SOMBA_AMQP_HOST}"
+      SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT}"
+      SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST}"
+      SOMBA_AMQP_USERNAME: "${SOMBA_AMQP_USERNAME}"
+      SOMBA_AMQP_PASSWORD: "${SOMBA_AMQP_PASSWORD}"
+      SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS}"
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
+      SOMBA_RECORD_SEGMENT_S: "${SOMBA_RECORD_SEGMENT_S}"
+      SOMBA_RECORD_RETENTION_H: "${SOMBA_RECORD_RETENTION_H}"
+      SOMBA_RECORD_RETENTION_SIZE_GB: "${SOMBA_RECORD_RETENTION_SIZE_GB}"
+      SOMBA_RECORD_GC_INTERVAL_S: "${SOMBA_RECORD_GC_INTERVAL_S}"
+      SOMBA_CAMERAS_FILE: "${SOMBA_CAMERAS_FILE}"
+      SOMBA_RECORDER_METRICS_PORT: "${SOMBA_RECORDER_METRICS_PORT}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+      - ./cameras.yaml:/app/somba_pipeline/cameras.yaml:ro
+    ports:
+      - "${SOMBA_RECORDER_METRICS_PORT}:${SOMBA_RECORDER_METRICS_PORT}"
+    networks: [somba-edge]
+    restart: unless-stopped
+
+  somba_indexer:
+    build:
+      context: ..
+    command: ["python", "-m", "somba_pipeline.segment_indexer_service"]
+    user: "0:0"
+    environment:
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
+      SOMBA_INDEXER_METRICS_PORT: "${SOMBA_INDEXER_METRICS_PORT}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-indexer:/var/lib/somba-edge
+    ports:
+      - "${SOMBA_INDEXER_METRICS_PORT}:${SOMBA_INDEXER_METRICS_PORT}"
+    depends_on:
+      - somba_recorder
+    networks: [somba-edge]
+    restart: unless-stopped
+
+  somba_retention:
+    build:
+      context: ..
+    command: ["python", "-m", "somba_pipeline.retention_service"]
+    user: "0:0"
+    environment:
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
+      SOMBA_RECORD_RETENTION_H: "${SOMBA_RECORD_RETENTION_H}"
+      SOMBA_RECORD_RETENTION_SIZE_GB: "${SOMBA_RECORD_RETENTION_SIZE_GB}"
+      SOMBA_RECORD_GC_INTERVAL_S: "${SOMBA_RECORD_GC_INTERVAL_S}"
+      SOMBA_RETENTION_METRICS_PORT: "${SOMBA_RETENTION_METRICS_PORT}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+    ports:
+      - "${SOMBA_RETENTION_METRICS_PORT}:${SOMBA_RETENTION_METRICS_PORT}"
+    depends_on:
+      - somba_recorder
+    networks: [somba-edge]
+    restart: unless-stopped
+
+  somba_upload:
+    build:
+      context: ..
+    command: ["python", "-m", "somba_pipeline.upload_service"]
+    user: "0:0"
+    environment:
+      SOMBA_AMQP_HOST: "${SOMBA_AMQP_HOST}"
+      SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT}"
+      SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST}"
+      SOMBA_AMQP_USERNAME: "${SOMBA_AMQP_USERNAME}"
+      SOMBA_AMQP_PASSWORD: "${SOMBA_AMQP_PASSWORD}"
+      SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS}"
+      SOMBA_UPLOAD_ENABLED: "${SOMBA_UPLOAD_ENABLED}"
+      SOMBA_UPLOAD_CONCURRENCY: "${SOMBA_UPLOAD_CONCURRENCY}"
+      SOMBA_UPLOAD_BWLIMIT: "${SOMBA_UPLOAD_BWLIMIT}"
+      SOMBA_UPLOAD_DEST: "${SOMBA_UPLOAD_DEST}"
+      SOMBA_UPLOAD_PREFIX: "${SOMBA_UPLOAD_PREFIX}"
+      SOMBA_UPLOAD_VERIFY: "${SOMBA_UPLOAD_VERIFY}"
+      SOMBA_UPLOAD_RETRY_MAX: "${SOMBA_UPLOAD_RETRY_MAX}"
+      SOMBA_UPLOAD_RETRY_BACKOFF_S: "${SOMBA_UPLOAD_RETRY_BACKOFF_S}"
+      SOMBA_CAMERAS_FILE: "${SOMBA_CAMERAS_FILE}"
+      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
+      SOMBA_UPLOAD_METRICS_PORT: "${SOMBA_UPLOAD_METRICS_PORT}"
+      RCLONE_CONFIG: "${SOMBA_RCLONE_CONFIG_PATH}"
+      SOMBA_ROBOFLOW_API_KEY: "${SOMBA_ROBOFLOW_API_KEY}"
+      SOMBA_ROBOFLOW_WORKSPACE: "${SOMBA_ROBOFLOW_WORKSPACE}"
+      SOMBA_ROBOFLOW_WORKFLOW_ID: "${SOMBA_ROBOFLOW_WORKFLOW_ID}"
+      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI}"
+    volumes:
+      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-indexer:/var/lib/somba-edge
+      - ./secrets/rclone.conf:/app/somba_pipeline/deploy/secrets/rclone.conf:ro
+      - ../cameras.yaml:/app/somba_pipeline/cameras.yaml:ro
+    ports:
+      - "${SOMBA_UPLOAD_METRICS_PORT}:${SOMBA_UPLOAD_METRICS_PORT}"
+    depends_on:
+      rabbitmq-init:
+        condition: service_completed_successfully
+      somba_indexer:
+        condition: service_started
+    networks: [somba-edge]
+    restart: unless-stopped
+
+  somba_worker:
+    build:
+      context: ..
+    command: ["python", "-m", "somba_pipeline.worker"]
+    user: "0:0"
+    environment:
+      SOMBA_AMQP_HOST: "${SOMBA_AMQP_HOST}"
+      SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT}"
+      SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST}"
+      SOMBA_AMQP_USERNAME: "${SOMBA_AMQP_USERNAME}"
+      SOMBA_AMQP_PASSWORD: "${SOMBA_AMQP_PASSWORD}"
+      SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS}"
+      SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT}"
+      SOMBA_G2RTC_HOST: "${SOMBA_G2RTC_HOST}"
+      SOMBA_CAMERAS_FILE: "${SOMBA_CAMERAS_FILE}"
+      SOMBA_METRICS_PORT: "${SOMBA_METRICS_PORT}"
+      SOMBA_ROBOFLOW_API_KEY: "${SOMBA_ROBOFLOW_API_KEY}"
+      SOMBA_ROBOFLOW_WORKSPACE: "${SOMBA_ROBOFLOW_WORKSPACE}"
+      SOMBA_ROBOFLOW_WORKFLOW_ID: "${SOMBA_ROBOFLOW_WORKFLOW_ID}"
+      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI}"
+    volumes:
+      - ../cameras.yaml:/app/somba_pipeline/cameras.yaml:ro
+      - somba-state:/var/lib/somba
+    depends_on:
+      rabbitmq-init:
+        condition: service_completed_successfully
+      somba_recorder:
+        condition: service_started
+    ports:
+      - "${SOMBA_METRICS_PORT}:${SOMBA_METRICS_PORT}"
+    networks: [somba-edge]
+    restart: unless-stopped
+
+networks:
+  somba-edge:
+    driver: bridge
+
+volumes:
+  rabbitmq-data:
+  somba-state:
+  somba-recordings:
+  somba-indexer:

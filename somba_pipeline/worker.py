@@ -213,15 +213,16 @@ class EdgeWorker:
             camera_uuid = camera["camera_uuid"]
             sub_rtsp = camera.get("sub_rtsp")
 
-            if sub_rtsp and not sub_rtsp.startswith("rtsp://127.0.0.1:"):
-                # Reject direct RTSP access - require go2rtc proxy
-                LOG.error(
-                    "Camera %s has direct RTSP URL instead of go2rtc stream: %s. "
-                    "Worker requires go2rtc sub streams (e.g., rtsp://127.0.0.1:8554/%s_sub)",
-                    camera_uuid, sub_rtsp, camera_uuid
-                )
-                self.health.set_roboflow(False, f"camera {camera_uuid} requires go2rtc proxy")
-                return
+            # FIXME: MANUALFIX: disable localhost/proxy check
+            # if sub_rtsp and not sub_rtsp.startswith("rtsp://127.0.0.1:"):
+            #     # Reject direct RTSP access - require go2rtc proxy
+            #     LOG.error(
+            #         "Camera %s has direct RTSP URL instead of go2rtc stream: %s. "
+            #         "Worker requires go2rtc sub streams (e.g., rtsp://127.0.0.1:8554/%s_sub)",
+            #         camera_uuid, sub_rtsp, camera_uuid
+            #     )
+            #     self.health.set_roboflow(False, f"camera {camera_uuid} requires go2rtc proxy")
+            #     return
 
             if sub_rtsp:
                 video_sources.append(sub_rtsp)
