@@ -278,11 +278,12 @@ class EdgeWorker:
         except Exception:  # pragma: no cover - defensive
             LOG.exception("Error while stopping pipeline")
 
-    def _pipeline_prediction_handler(self, prediction: AnyPrediction, frame: VideoFrame) -> None:
+    def _pipeline_prediction_handler(self, predictions: Any, frames: Any) -> None:
+        """Handle prediction callbacks from inference pipeline, supporting both single and batch modes."""
         if self._loop is None:
             return
         future = asyncio.run_coroutine_threadsafe(
-            self._handle_prediction(prediction, frame),
+            self._handle_prediction(predictions, frames),
             self._loop,
         )
         future.add_done_callback(self._log_future_exception)
@@ -340,7 +341,25 @@ class EdgeWorker:
             reason = payload.get("error_message") or payload.get("error_type") or "source error"
             self.health.set_camera_state(runtime.uuid, "error", reason=str(reason))
 
-    async def _handle_prediction(self, prediction: AnyPrediction, video_frame: VideoFrame) -> None:
+    async def _handle_prediction(self, predictions: Any, frames: Any) -> None:
+        """Handle prediction results, supporting both single and batch modes."""
+        # Detect if we're dealing with batch data
+        is_batch_predictions = isinstance(predictions, list)
+        is_batch_frames = isinstance(frames, list)
+
+        if is_batch_predictions != is_batch_frames:
+            LOG.warning("Mismatched prediction/frame batch format, skipping processing")
+            return
+
+        if is_batch_predictions:
+            # Handle batch mode - process each prediction/frame pair
+            await self._handle_batch_predictions(predictions, frames)
+        else:
+            # Handle single object mode - legacy behavior
+            await self._handle_single_prediction(predictions, frames)
+
+    async def _handle_single_prediction(self, prediction: AnyPrediction, video_frame: VideoFrame) -> None:
+        """Handle a single prediction/frame pair (legacy mode for single camera)."""
         source_id = video_frame.source_id
         if source_id is None:
             return
@@ -348,6 +367,30 @@ class EdgeWorker:
         if runtime is None:
             return
 
+        await self._process_prediction_for_camera(prediction, video_frame, runtime)
+
+    async def _handle_batch_predictions(self, predictions: List[Any], frames: List[Any]) -> None:
+        """Handle batch predictions from multiple cameras."""
+        if len(predictions) != len(frames):
+            LOG.warning("Batch predictions and frames length mismatch, skipping processing")
+            return
+
+        for prediction, frame in zip(predictions, frames):
+            if prediction is None or frame is None:
+                # Skip empty slots in batch data (normal behavior)
+                continue
+
+            if not hasattr(frame, 'source_id') or frame.source_id is None:
+                continue
+
+            runtime = self._camera_by_source.get(int(frame.source_id))
+            if runtime is None:
+                continue
+
+            await self._process_prediction_for_camera(prediction, frame, runtime)
+
+    async def _process_prediction_for_camera(self, prediction: Any, video_frame: Any, runtime: CameraRuntime) -> None:
+        """Process a prediction for a specific camera runtime."""
         prev_monotonic = runtime.last_frame_monotonic
         now_monotonic = time.monotonic()
         runtime.last_frame_monotonic = now_monotonic
@@ -356,7 +399,7 @@ class EdgeWorker:
         runtime.last_frame_ts = frame_ts if frame_ts.tzinfo else frame_ts.replace(tzinfo=timezone.utc)
         runtime.last_frame_iso = _isoformat(runtime.last_frame_ts)
 
-        fps_in_fallback = video_frame.measured_fps or video_frame.fps
+        fps_in_fallback = getattr(video_frame, 'measured_fps', None) or getattr(video_frame, 'fps', None)
         runtime.fps_in = self._compute_fps(runtime.fps_in, prev_monotonic, now_monotonic, fps_in_fallback)
         runtime.fps_inferred = self._compute_fps(runtime.fps_inferred, prev_monotonic, now_monotonic)
 
@@ -375,7 +418,13 @@ class EdgeWorker:
             fps_inferred=round(runtime.fps_inferred, 2) if runtime.fps_inferred > 0 else None,
         )
 
-        frame_h, frame_w = video_frame.image.shape[:2]
+        # Get frame dimensions safely
+        try:
+            frame_h, frame_w = video_frame.image.shape[:2]
+        except AttributeError:
+            # Fallback if image shape not available
+            frame_h, frame_w = 1080, 1920  # Default dimensions
+
         detections = self._prepare_detections(prediction, frame_w, frame_h)
         payload = {
             "schema_version": "v1",
@@ -386,7 +435,7 @@ class EdgeWorker:
                 "w": frame_w,
                 "h": frame_h,
                 "fps": self._frame_fps_value(video_frame, runtime),
-                "index": int(video_frame.frame_id),
+                "index": int(getattr(video_frame, 'frame_id', 0)),
             },
             "detections": detections,
             "pipeline": {
