@@ -100,14 +100,17 @@ class FfmpegRecorder:
         # Generate file path with UTC timestamp scheme
         file_path = self._generate_file_path(start_time)
 
-        # Build go2rtc stream URL
-        stream_url = f"{self.go2rtc_url}/api/stream.mp4?src={self.camera_uuid}_main"
+        # Ensure the directory structure exists
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Build go2rtc stream URL - use the camera UUID directly as stream name
+        # go2rtc streams are named like "cam-b4b00f5-ch1", not "cam-b4b00f5-ch1_main"
+        stream_url = f"{self.go2rtc_url}/api/stream.mp4?src={self.camera_uuid}"
 
         # Build ffmpeg command for stream copy
         cmd = [
             "ffmpeg",
             "-y",  # Overwrite output files
-            "-rtsp_transport", "tcp",  # Use TCP for more reliable connection
             "-i", stream_url,
             "-t", str(self.segment_duration),  # Duration
             "-c", "copy",  # Stream copy (no re-encoding)
@@ -216,7 +219,7 @@ class FfmpegRecorder:
             "recording": not self._stop_event.is_set(),
             "current_process": self._current_process is not None,
             "segment_duration": self.segment_duration,
-            "stream_url": f"{self.go2rtc_url}/api/stream.mp4?src={self.camera_uuid}_main",
+            "stream_url": f"{self.go2rtc_url}/api/stream.mp4?src={self.camera_uuid}",
             "record_dir": str(self.record_dir),
         }
 

@@ -295,10 +295,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     ffmpeg_recorder = None
     try:
         edge_config = load_edge_config()
-        cameras = edge_config.get("cameras", [])
+        cameras = edge_config.cameras.cameras
 
         if cameras:
-            go2rtc_url = os.getenv("SOMBA_G2RTC_URL", "http://localhost:1984")
+            # Construct go2rtc URL from host and port environment variables
+            g2rtc_host = os.getenv("SOMBA_G2RTC_HOST", "127.0.0.1")
+            g2rtc_port = os.getenv("SOMBA_G2RTC_API_PORT", "1984")
+
+            # Use host.docker.internal if host is set to localhost/127.0.0.1 to access host services
+            if g2rtc_host in {"127.0.0.1", "localhost"}:
+                g2rtc_host = "host.docker.internal"
+
+            go2rtc_url = f"http://{g2rtc_host}:{g2rtc_port}"
             LOG.info("Found %d cameras, enabling ffmpeg recording from go2rtc at %s", len(cameras), go2rtc_url)
 
             ffmpeg_recorder = MultiCameraFfmpegRecorder(
