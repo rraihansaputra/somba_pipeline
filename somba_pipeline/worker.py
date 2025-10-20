@@ -445,15 +445,50 @@ class EdgeWorker:
         }
 
         routing_key = inference_routing_key(self.config.edge_id, runtime.uuid)
-        await self._publish_inference(routing_key, payload, runtime.uuid)
+        if detections:  # Only publish if there are detections to report
+            await self._publish_inference(routing_key, payload, runtime.uuid)
+        else:
+            LOG.debug("Skipping inference publish for %s: no detections", runtime.uuid)
 
     def _prepare_detections(self, prediction: Any, frame_w: int, frame_h: int) -> List[Dict[str, Any]]:
         if frame_w <= 0 or frame_h <= 0:
             return []
+
+  
         candidates: List[Dict[str, Any]] = []
         if isinstance(prediction, dict):
-            if isinstance(prediction.get("predictions"), list):
-                candidates = prediction["predictions"]  # type: ignore[assignment]
+            predictions_obj = prediction.get("predictions")
+            if isinstance(predictions_obj, list):
+                candidates = predictions_obj  # type: ignore[assignment]
+            elif isinstance(predictions_obj, object) and hasattr(predictions_obj, 'xyxy'):
+                # Handle supervision.detection.core.Detections object
+                try:
+                    import numpy as np
+                    detections_obj = predictions_obj
+                    if hasattr(detections_obj, 'xyxy') and hasattr(detections_obj, 'confidence') and hasattr(detections_obj, 'class_id'):
+                        boxes = detections_obj.xyxy
+                        confidences = detections_obj.confidence
+                        class_ids = detections_obj.class_id
+
+                        if len(boxes) > 0:
+                            for i in range(len(boxes)):
+                                x1, y1, x2, y2 = boxes[i]
+                                conf = float(confidences[i]) if i < len(confidences) else 0.0
+                                class_id = int(class_ids[i]) if i < len(class_ids) else 0
+
+                                candidates.append({
+                                    "x": float((x1 + x2) / 2),  # center_x
+                                    "y": float((y1 + y2) / 2),  # center_y
+                                    "width": float(x2 - x1),     # width
+                                    "height": float(y2 - y1),    # height
+                                    "confidence": conf,
+                                    "class_id": class_id,
+                                    "class": f"class_{class_id}"  # placeholder class name
+                                })
+                    else:
+                        pass  # Missing required attributes
+                except Exception:
+                    pass  # Failed to parse supervision.Detections object
             elif isinstance(prediction.get("detections"), list):
                 candidates = prediction["detections"]  # type: ignore[assignment]
         elif isinstance(prediction, list):
