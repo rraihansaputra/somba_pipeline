@@ -471,10 +471,21 @@ class EdgeWorker:
                         class_ids = detections_obj.class_id
 
                         if len(boxes) > 0:
+                            # Try to get class names from the detections object
+                            class_names = None
+                            if hasattr(detections_obj, 'data') and isinstance(detections_obj.data, dict):
+                                class_names = detections_obj.data.get('class_name')
+
                             for i in range(len(boxes)):
                                 x1, y1, x2, y2 = boxes[i]
                                 conf = float(confidences[i]) if i < len(confidences) else 0.0
                                 class_id = int(class_ids[i]) if i < len(class_ids) else 0
+
+                                # Get class name from detections object or use placeholder
+                                if class_names is not None and i < len(class_names):
+                                    class_name = str(class_names[i])
+                                else:
+                                    class_name = f"class_{class_id}"
 
                                 candidates.append({
                                     "x": float((x1 + x2) / 2),  # center_x
@@ -483,7 +494,7 @@ class EdgeWorker:
                                     "height": float(y2 - y1),    # height
                                     "confidence": conf,
                                     "class_id": class_id,
-                                    "class": f"class_{class_id}"  # placeholder class name
+                                    "class": class_name
                                 })
                     else:
                         pass  # Missing required attributes
@@ -518,10 +529,29 @@ class EdgeWorker:
                 conf_val = 0.0
             conf_val = max(0.0, min(1.0, conf_val))
 
-            label = det.get("class") or det.get("label") or det.get("name") or "object"
+            # Extract class information
+            class_name = det.get("class") or det.get("label") or det.get("name")
+            class_id_raw = det.get("class_id")
+
+            # Determine class_id
+            if class_id_raw is not None:
+                try:
+                    class_id = int(class_id_raw)
+                except (TypeError, ValueError):
+                    class_id = None
+            else:
+                class_id = None
+
+            # Determine label: prefer class_name, fallback to class_{id} or "object"
+            if class_name:
+                label = str(class_name)
+            elif class_id is not None:
+                label = f"class_{class_id}"
+            else:
+                label = "object"
 
             detection: Dict[str, Any] = {
-                "label": str(label),
+                "label": label,
                 "conf": conf_val,
                 "bbox_xywh_norm": {
                     "x": round(x0, 6),
@@ -530,10 +560,21 @@ class EdgeWorker:
                     "h": round(h_norm, 6),
                 },
             }
+
+            # Add class and class_id if available
+            if class_name:
+                detection["class"] = str(class_name)
+            if class_id is not None:
+                detection["class_id"] = class_id
+
+            # Add optional fields
+            if det.get("detection_id"):
+                detection["detection_id"] = str(det["detection_id"])
             if det.get("zone"):
                 detection["zone"] = det["zone"]
             if det.get("track_id"):
                 detection["track_id"] = str(det["track_id"])
+
             detections.append(detection)
         return detections
 
