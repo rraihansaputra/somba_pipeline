@@ -24,6 +24,7 @@ SOMBA_EDGE_ID="${SOMBA_EDGE_ID:-somba-edge-unknown}"
 STATUS_EXCHANGE="${STATUS_EXCHANGE:-somba.events.status}"
 INFERENCE_EXCHANGE="${INFERENCE_EXCHANGE:-somba.events.inference}"
 RECORDINGS_EXCHANGE="${RECORDINGS_EXCHANGE:-somba.events.recordings}"  # replaces somba.video
+DETECTIONS_EXCHANGE="${DETECTIONS_EXCHANGE:-somba.detections}"
 
 # Video upload queueing (local processing queues stay as-is)
 VIDEO_UPLOAD_QUEUE="${VIDEO_UPLOAD_QUEUE:-video.upload.requests}"
@@ -37,6 +38,7 @@ VIDEO_DECLARE_UPLOAD_QUEUE="$(lower "${VIDEO_DECLARE_UPLOAD_QUEUE:-true}")"
 SOMBA_SHOVEL_ENABLE_STATUS="$(lower "${SOMBA_SHOVEL_ENABLE_STATUS:-false}")"
 SOMBA_SHOVEL_ENABLE_INFERENCE="$(lower "${SOMBA_SHOVEL_ENABLE_INFERENCE:-false}")"
 SOMBA_SHOVEL_ENABLE_RECORDINGS="$(lower "${SOMBA_SHOVEL_ENABLE_RECORDINGS:-false}")"  # new; replaces SOMBA_SHOVEL_ENABLE_VIDEO
+SOMBA_SHOVEL_ENABLE_DETECTIONS="$(lower "${SOMBA_SHOVEL_ENABLE_DETECTIONS:-false}")"
 SOMBA_SHOVEL_CP_URI="${SOMBA_SHOVEL_CP_URI:-}"
 SOMBA_SHOVEL_RECONNECT_MS="${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
 
@@ -44,6 +46,7 @@ SOMBA_SHOVEL_RECONNECT_MS="${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
 BUF_INFER_BYTES="${BUF_INFER_BYTES:-6442450944}"       # 6 GiB
 BUF_STATUS_BYTES="${BUF_STATUS_BYTES:-2147483648}"      # 2 GiB
 BUF_RECORDINGS_BYTES="${BUF_RECORDINGS_BYTES:-2147483648}" # 2 GiB
+BUF_DETECTIONS_BYTES="${BUF_DETECTIONS_BYTES:-2147483648}" # 2 GiB
 BUF_OVERFLOW="${BUF_OVERFLOW:-drop-head}"               # keep newest
 BUF_MODE="${BUF_MODE:-lazy}"
 
@@ -57,11 +60,13 @@ RECONNECT_DELAY=$(( ${SOMBA_SHOVEL_RECONNECT_MS:-5000} / 1000 )); [ "$RECONNECT_
 Q_INFER_BUF="q.edge.${SOMBA_EDGE_ID}.inference.buffer"
 Q_STATUS_BUF="q.edge.${SOMBA_EDGE_ID}.status.buffer"
 Q_RECS_BUF="q.edge.${SOMBA_EDGE_ID}.recordings.buffer"
+Q_DETECTIONS_BUF="q.edge.${SOMBA_EDGE_ID}.detections.buffer"
 
 # Routing keys (edge-scoped)
 RK_INFER="inference.${SOMBA_EDGE_ID}.#"
 RK_STATUS="status.${SOMBA_EDGE_ID}.#"
 RK_RECS="recordings.${SOMBA_EDGE_ID}.#"
+RK_DETECTIONS="detection.${SOMBA_EDGE_ID}.#"
 
 # ---------- HTTP helpers ----------
 curl_put() { curl -sS -u "$AUTH" -H "content-type: application/json" -X PUT  "${RABBITMQ_MANAGEMENT_URL}$1" --data "$2" >/dev/null; }
@@ -131,7 +136,7 @@ wait_for_management
 VHOST_ENC=$(encode "$SOMBA_AMQP_VHOST")
 
 # safety: if any shovel is enabled, CP URI must exist
-if [ "${SOMBA_SHOVEL_ENABLE_STATUS}" = "true" ] || [ "${SOMBA_SHOVEL_ENABLE_INFERENCE}" = "true" ] || [ "${SOMBA_SHOVEL_ENABLE_RECORDINGS}" = "true" ]; then
+if [ "${SOMBA_SHOVEL_ENABLE_STATUS}" = "true" ] || [ "${SOMBA_SHOVEL_ENABLE_INFERENCE}" = "true" ] || [ "${SOMBA_SHOVEL_ENABLE_RECORDINGS}" = "true" ] || [ "${SOMBA_SHOVEL_ENABLE_DETECTIONS}" = "true" ]; then
   [ -n "$SOMBA_SHOVEL_CP_URI" ] || { log "ERROR: SOMBA_SHOVEL_CP_URI must be set when shovels are enabled."; exit 2; }
 fi
 
@@ -141,6 +146,7 @@ declare_vhost_user_perms
 declare_exchange "$STATUS_EXCHANGE"
 declare_exchange "$INFERENCE_EXCHANGE"
 declare_exchange "$RECORDINGS_EXCHANGE"
+declare_exchange "$DETECTIONS_EXCHANGE"
 
 # Local processing queues (video upload request & DLQ) – unchanged behavior
 if [ "$VIDEO_DECLARE_UPLOAD_QUEUE" = "true" ]; then
@@ -161,14 +167,17 @@ fi
 BUF_ARGS_INFER=$(printf '{"x-queue-mode":"%s","x-max-length-bytes":%s,"x-overflow":"%s"}' "$BUF_MODE" "$BUF_INFER_BYTES" "$BUF_OVERFLOW")
 BUF_ARGS_STATUS=$(printf '{"x-queue-mode":"%s","x-max-length-bytes":%s,"x-overflow":"%s"}' "$BUF_MODE" "$BUF_STATUS_BYTES" "$BUF_OVERFLOW")
 BUF_ARGS_RECS=$(printf '{"x-queue-mode":"%s","x-max-length-bytes":%s,"x-overflow":"%s"}' "$BUF_MODE" "$BUF_RECORDINGS_BYTES" "$BUF_OVERFLOW")
+BUF_ARGS_DETECTIONS=$(printf '{"x-queue-mode":"%s","x-max-length-bytes":%s,"x-overflow":"%s"}' "$BUF_MODE" "$BUF_DETECTIONS_BYTES" "$BUF_OVERFLOW")
 
-declare_queue "$Q_INFER_BUF"   "$BUF_ARGS_INFER"
-declare_queue "$Q_STATUS_BUF"  "$BUF_ARGS_STATUS"
-declare_queue "$Q_RECS_BUF"    "$BUF_ARGS_RECS"
+declare_queue "$Q_INFER_BUF"       "$BUF_ARGS_INFER"
+declare_queue "$Q_STATUS_BUF"      "$BUF_ARGS_STATUS"
+declare_queue "$Q_RECS_BUF"        "$BUF_ARGS_RECS"
+declare_queue "$Q_DETECTIONS_BUF"  "$BUF_ARGS_DETECTIONS"
 
-bind_queue "$Q_INFER_BUF"   "$INFERENCE_EXCHANGE"  "$RK_INFER"
-bind_queue "$Q_STATUS_BUF"  "$STATUS_EXCHANGE"     "$RK_STATUS"
-bind_queue "$Q_RECS_BUF"    "$RECORDINGS_EXCHANGE" "$RK_RECS"
+bind_queue "$Q_INFER_BUF"       "$INFERENCE_EXCHANGE"   "$RK_INFER"
+bind_queue "$Q_STATUS_BUF"      "$STATUS_EXCHANGE"      "$RK_STATUS"
+bind_queue "$Q_RECS_BUF"        "$RECORDINGS_EXCHANGE"  "$RK_RECS"
+bind_queue "$Q_DETECTIONS_BUF"  "$DETECTIONS_EXCHANGE"  "$RK_DETECTIONS"
 
 # ---------- Shovels (queue → exchange) ----------
 # remove any legacy exchange-source shovels first (idempotent)
@@ -176,6 +185,7 @@ remove_shovel_if_exists "somba.inference"
 remove_shovel_if_exists "somba.status"
 remove_shovel_if_exists "somba.video"
 remove_shovel_if_exists "somba.recordings"
+remove_shovel_if_exists "somba.detections"
 
 if [ "$SOMBA_SHOVEL_ENABLE_INFERENCE" = "true" ]; then
   declare_shovel_queue_source "somba.inference"  "$Q_INFER_BUF"   "$INFERENCE_EXCHANGE"
@@ -193,6 +203,12 @@ if [ "$SOMBA_SHOVEL_ENABLE_RECORDINGS" = "true" ]; then
   declare_shovel_queue_source "somba.recordings" "$Q_RECS_BUF"    "$RECORDINGS_EXCHANGE"
 else
   log "Recordings shovel disabled via SOMBA_SHOVEL_ENABLE_RECORDINGS"
+fi
+
+if [ "$SOMBA_SHOVEL_ENABLE_DETECTIONS" = "true" ]; then
+  declare_shovel_queue_source "somba.detections" "$Q_DETECTIONS_BUF" "$DETECTIONS_EXCHANGE"
+else
+  log "Detections shovel disabled via SOMBA_SHOVEL_ENABLE_DETECTIONS"
 fi
 
 log "RabbitMQ initialization complete."

@@ -203,6 +203,60 @@ class UploadWorker:
 
         return f"{base_path}/{camera_uuid}/{year}/{month}/{day}/main/{camera_uuid}_{timestamp}.mp4"
 
+    def _generate_detection_s3_key(self, camera_uuid: str, event_id: str) -> str:
+        """
+        Generate S3 object key for detection frames following the specification.
+
+        Format: <prefix>/<edge_id>/<camera_uuid>/detections/YYYY/MM/DD/<event_id>.jpg
+
+        Args:
+            camera_uuid: Camera identifier (e.g., "cam-abc123")
+            event_id: Event ID with timestamp (e.g., "cam-abc_20251031T143052123_a4f9")
+
+        Returns:
+            S3 object key string
+
+        Raises:
+            ValueError: If event_id format is invalid
+        """
+        # Parse timestamp from event_id format: cam-abc_20251031T143052123_a4f9
+        # Extract the timestamp part (middle component)
+        try:
+            # Split from right, assuming timestamp and random are last 2 parts
+            # This handles camera_uuid containing underscores (e.g., "cam_front_left")
+            parts = event_id.rsplit('_', 2)
+            if len(parts) != 3:
+                raise ValueError(f"Invalid event_id format: {event_id}")
+
+            timestamp_part = parts[1]  # e.g., "20251031T143052123"
+
+            # Parse timestamp to get date components
+            timestamp_dt = datetime.strptime(timestamp_part, "%Y%m%dT%H%M%S%f")
+
+        except ValueError as exc:
+            # Re-raise ValueError with more specific message
+            if "does not match format" in str(exc):
+                raise ValueError(f"Invalid event_id format: {event_id}") from exc
+            raise ValueError(f"Failed to parse event_id '{event_id}': {exc}") from exc
+        except IndexError as exc:
+            raise ValueError(f"Invalid event_id format: {event_id}") from exc
+
+        prefix = self.upload_prefix.rstrip("/")
+
+        # Handle prefix that might already contain edge_id
+        if f"/{self._edge_id}" in prefix:
+            base_path = prefix
+        else:
+            base_path = f"{prefix}/{self._edge_id}"
+
+        # Format date components from parsed timestamp
+        year = timestamp_dt.strftime("%Y")
+        month = timestamp_dt.strftime("%m")
+        day = timestamp_dt.strftime("%d")
+
+        # Return S3 key for detection frame
+        return f"{base_path}/{camera_uuid}/detections/{year}/{month}/{day}/{event_id}.jpg"
+
     async def _check_remote_exists(self, upload_key: str, segment: Dict) -> bool:
         """
         Check if the object already exists remotely.
@@ -377,6 +431,179 @@ class UploadWorker:
             except:
                 pass
             raise
+
+    async def _upload_file_with_rclone(self, local_path: Path, s3_key: str) -> bool:
+        """
+        Upload a single file to S3 using rclone with existing infrastructure.
+
+        This helper method reuses the existing rclone infrastructure, bandwidth limiting,
+        and retry logic from the video segment upload functionality.
+
+        Args:
+            local_path: Local file path to upload
+            s3_key: S3 object key (destination path)
+
+        Returns:
+            True if upload succeeded, False otherwise
+        """
+        remote_path = f"{self.upload_dest}/{s3_key}"
+        file_size = local_path.stat().st_size if local_path.exists() else 0
+
+        LOG.info(
+            "Starting file upload: %s -> %s (%d bytes)",
+            local_path.name,
+            s3_key,
+            file_size
+        )
+
+        # Build rclone command using existing infrastructure
+        cmd = [
+            "rclone",
+            "copyto",
+            str(local_path),
+            remote_path,
+        ]
+
+        # Add bandwidth limit if specified (reuse existing config)
+        if self.bandwidth_limit:
+            cmd.extend(["--bwlimit", self.bandwidth_limit])
+
+        # Add verification (reuse existing config)
+        if self.upload_verify == "sha256":
+            cmd.extend(["--checksum"])
+        elif self.upload_verify == "etag":
+            cmd.extend(["--check-first"])
+
+        # Add progress for larger files (same logic as segment uploads)
+        if file_size > 50 * 1024 * 1024:  # 50MB+
+            cmd.extend(["--progress"])
+
+        # Retry logic using existing configuration
+        for attempt in range(self.upload_retry_max + 1):
+            try:
+                if attempt > 0:
+                    backoff = self.upload_retry_backoff * (2 ** (attempt - 1))
+                    LOG.info(
+                        "File upload attempt %d/%d for %s (retrying in %ds)",
+                        attempt + 1,
+                        self.upload_retry_max + 1,
+                        s3_key,
+                        backoff
+                    )
+                    await asyncio.sleep(backoff)
+
+                LOG.debug("Running rclone command: %s", " ".join(cmd))
+
+                # Calculate timeout based on file size (reuse existing logic)
+                size_mb = file_size / (1024 * 1024)
+                timeout = min(1800, max(300, int(size_mb * 6)))  # 5s per MB, 5-30 min
+
+                result = await self._run_rclone_command(cmd, timeout=timeout)
+
+                if result.returncode == 0:
+                    LOG.info("File upload completed successfully: %s", s3_key)
+                    return True
+                else:
+                    LOG.error(
+                        "File upload failed (attempt %d): %s - %s",
+                        attempt + 1,
+                        s3_key,
+                        result.stderr or result.stdout
+                    )
+
+            except asyncio.TimeoutError:
+                LOG.error(
+                    "File upload timeout (attempt %d): %s",
+                    attempt + 1,
+                    s3_key
+                )
+            except Exception as exc:
+                LOG.error(
+                    "File upload exception (attempt %d): %s - %s",
+                    attempt + 1,
+                    s3_key,
+                    exc
+                )
+
+        return False
+
+    async def _upload_detection_frame(self, jpg_path: Path, json_path: Path) -> bool:
+        """
+        Upload detection frame (JPEG + JSON) to S3 atomically.
+
+        This method uploads both the JPEG frame and its corresponding JSON metadata
+        to S3. The upload is atomic - both files must succeed or neither is considered
+        successfully uploaded. If JPEG upload fails, JSON upload is skipped. If JSON
+        upload fails after successful JPEG upload, a warning is logged.
+
+        Args:
+            jpg_path: Path to JPEG frame file
+            json_path: Path to JSON metadata file
+
+        Returns:
+            True if both files uploaded successfully, False otherwise
+        """
+        if not jpg_path.exists():
+            LOG.error("JPEG file does not exist: %s", jpg_path)
+            return False
+
+        if not json_path.exists():
+            LOG.error("JSON file does not exist: %s", json_path)
+            return False
+
+        # Extract camera_uuid and event_id from filename
+        try:
+            event_id = jpg_path.stem
+            # Split from right, assuming timestamp and random are last 2 parts
+            # This handles camera_uuid containing underscores (e.g., "cam_front_left")
+            parts = event_id.rsplit('_', 2)
+            if len(parts) != 3:
+                LOG.error("Invalid event_id format in filename: %s", event_id)
+                return False
+
+            camera_uuid = parts[0]
+
+        except (ValueError, IndexError) as exc:
+            LOG.error("Failed to extract camera_uuid and event_id from paths: %s", exc)
+            return False
+
+        # Generate S3 keys for both files
+        try:
+            jpg_s3_key = self._generate_detection_s3_key(camera_uuid, event_id)
+            json_s3_key = jpg_s3_key.replace('.jpg', '.json')
+        except ValueError as exc:
+            LOG.error("Failed to generate S3 keys: %s", exc)
+            return False
+
+        LOG.info(
+            "Starting detection frame upload: %s -> %s",
+            event_id,
+            jpg_s3_key
+        )
+
+        # Upload JPEG first (primary file)
+        jpg_success = await self._upload_file_with_rclone(jpg_path, jpg_s3_key)
+        if not jpg_success:
+            LOG.error("JPEG upload failed, skipping JSON upload: %s", event_id)
+            return False
+
+        # Upload JSON metadata (secondary file)
+        json_success = await self._upload_file_with_rclone(json_path, json_s3_key)
+        if not json_success:
+            # JPEG was uploaded but JSON failed - this is a failed upload
+            # Both files must succeed for atomic upload requirement
+            LOG.error(
+                "JSON upload failed after successful JPEG upload: %s (JPEG uploaded, JSON failed) - upload failed, will retry",
+                event_id
+            )
+            # Return False since the upload is not complete without both files
+            return False
+
+        LOG.info(
+            "Detection frame upload completed successfully: %s (JPEG + JSON)",
+            event_id
+        )
+        return True
 
     async def _emit_upload_success(
         self,

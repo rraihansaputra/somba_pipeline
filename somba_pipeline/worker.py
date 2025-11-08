@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from aiohttp import web
@@ -38,6 +39,7 @@ from .events import (
     status_camera_routing_key,
     status_edge_routing_key,
 )
+from .frame_capture import FrameCapturer
 from .health import HealthReporter, health_handler
 from .metrics import METRICS, metrics_handler
 
@@ -114,6 +116,20 @@ class EdgeWorker:
                 state="connecting" if enable_pipeline else "up",
                 reason="pipeline not initialised" if enable_pipeline else "smoke demo",
             )
+
+        # Initialize FrameCapturer for detection frame saving
+        detections_dir = Path(os.environ.get("SOMBA_DETECTIONS_DIR", "/var/lib/somba-edge/detections"))
+        jpeg_quality = int(os.environ.get("SOMBA_DETECTIONS_JPEG_QUALITY", "85"))
+        self._detections_enabled = os.environ.get("SOMBA_DETECTIONS_ENABLED", "true").lower() == "true"
+
+        try:
+            self._frame_capturer = FrameCapturer(detections_dir, jpeg_quality)
+            LOG.info("FrameCapturer initialized: dir=%s, quality=%d, enabled=%s",
+                    detections_dir, jpeg_quality, self._detections_enabled)
+        except Exception as exc:
+            LOG.warning("Failed to initialize FrameCapturer: %s. Detection frames will not be saved.", exc)
+            self._frame_capturer = None
+            self._detections_enabled = False
 
         self._app = web.Application()
         self._app["health_reporter"] = self.health
@@ -389,6 +405,75 @@ class EdgeWorker:
 
             await self._process_prediction_for_camera(prediction, frame, runtime)
 
+    async def _save_detection_frame(self, video_frame: Any, detections: List[Dict[str, Any]], runtime: CameraRuntime) -> Optional[Dict[str, str]]:
+        """
+        Save detection frame using FrameCapturer if enabled.
+
+        Args:
+            video_frame: Video frame object with image data
+            detections: List of detection dictionaries
+            runtime: Camera runtime information
+
+        Returns:
+            Dictionary with frame_file, event_id, and local_path, or None if saving failed/disabled
+        """
+        if not self._detections_enabled or self._frame_capturer is None:
+            return None
+
+        if not detections:
+            return None  # Only save frames with actual detections
+
+        try:
+            # Get frame image from video_frame
+            frame_image = getattr(video_frame, 'image', None)
+            if frame_image is None:
+                LOG.warning("No image data available in video_frame for camera %s", runtime.uuid)
+                return None
+
+            # Prepare metadata for frame capture
+            metadata = {
+                "camera_uuid": runtime.uuid,
+                "camera_name": runtime.name,
+                "edge_id": self.config.edge_id,
+                "timestamp": runtime.last_frame_iso,
+                "frame_info": {
+                    "width": int(getattr(video_frame, 'width', 0)),
+                    "height": int(getattr(video_frame, 'height', 0)),
+                    "fps": self._frame_fps_value(video_frame, runtime),
+                    "index": int(getattr(video_frame, 'frame_id', 0)),
+                },
+                "pipeline": {
+                    "roboflow": {"workflow_id": self.config.roboflow.workflow_id},
+                    "accel": self.config.roboflow.accel,
+                }
+            }
+
+            # Save frame using FrameCapturer in background thread
+            jpg_path, event_id = await asyncio.to_thread(
+                self._frame_capturer.save_frame,
+                camera_uuid=runtime.uuid,
+                frame_bgr=frame_image,
+                detections=detections,
+                metadata=metadata
+            )
+
+            # Return frame information
+            relative_path = str(jpg_path.relative_to(self._frame_capturer.base_dir))
+            frame_info = {
+                "frame_file": jpg_path.name,
+                "event_id": event_id,
+                "local_path": str(jpg_path)
+            }
+            LOG.debug("Saved detection frame: %s (event_id: %s)", relative_path, event_id)
+            return frame_info
+
+        except (OSError, IOError, ValueError) as exc:
+            LOG.warning("Failed to save detection frame for camera %s: %s", runtime.uuid, exc)
+            return None
+        except Exception as exc:
+            LOG.exception("Unexpected error saving detection frame for camera %s: %s", runtime.uuid, exc)
+            return None
+
     async def _process_prediction_for_camera(self, prediction: Any, video_frame: Any, runtime: CameraRuntime) -> None:
         """Process a prediction for a specific camera runtime."""
         prev_monotonic = runtime.last_frame_monotonic
@@ -426,6 +511,12 @@ class EdgeWorker:
             frame_h, frame_w = 1080, 1920  # Default dimensions
 
         detections = self._prepare_detections(prediction, frame_w, frame_h)
+
+        # Save detection frame if there are detections and frame capture is enabled
+        frame_info = None
+        if detections:
+            frame_info = await self._save_detection_frame(video_frame, detections, runtime)
+
         payload = {
             "schema_version": "v1",
             "ts_utc": _now_iso(),
@@ -443,6 +534,14 @@ class EdgeWorker:
                 "accel": self.config.roboflow.accel,
             },
         }
+
+        # Add frame reference if frame was saved
+        if frame_info:
+            payload.update({
+                "frame_file": frame_info["frame_file"],
+                "event_id": frame_info["event_id"],
+                "local_path": frame_info["local_path"]
+            })
 
         routing_key = inference_routing_key(self.config.edge_id, runtime.uuid)
         if detections:  # Only publish if there are detections to report
@@ -463,7 +562,6 @@ class EdgeWorker:
             elif isinstance(predictions_obj, object) and hasattr(predictions_obj, 'xyxy'):
                 # Handle supervision.detection.core.Detections object
                 try:
-                    import numpy as np
                     detections_obj = predictions_obj
                     if hasattr(detections_obj, 'xyxy') and hasattr(detections_obj, 'confidence') and hasattr(detections_obj, 'class_id'):
                         boxes = detections_obj.xyxy

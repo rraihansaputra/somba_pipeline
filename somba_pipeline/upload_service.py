@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -23,6 +24,7 @@ import aio_pika
 
 from .upload.producer import UploadProducer
 from .upload.worker import UploadWorker
+from .upload.detection_scanner import DetectionFrameScanner
 from .segment_indexer.indexer import SegmentIndexer
 from .core import load_edge_config
 
@@ -58,6 +60,14 @@ class UploadService:
             bandwidth_limit=os.getenv("SOMBA_UPLOAD_BWLIMIT"),
         )
 
+        # Initialize detection frame scanner
+        detections_dir = Path(os.getenv("SOMBA_DETECTIONS_DIR", "/var/lib/somba-edge/detections"))
+        self.detection_scanner = DetectionFrameScanner(detections_dir)
+
+        # Detection upload configuration
+        self.detection_upload_enabled = os.getenv("SOMBA_UPLOAD_DETECTIONS_ENABLED", "true").lower() == "true"
+        self.detection_upload_interval = int(os.getenv("SOMBA_UPLOAD_DETECTIONS_BATCH_INTERVAL_S", "5"))
+
         # HTTP app for metrics and health
         self.app = web.Application()
         self._setup_routes()
@@ -65,6 +75,7 @@ class UploadService:
         # AMQP subscription tasks
         self._upload_consumer_task: Optional[asyncio.Task] = None
         self._inference_consumer_task: Optional[asyncio.Task] = None
+        self._detection_upload_task: Optional[asyncio.Task] = None
 
     def _setup_routes(self) -> None:
         """Setup HTTP routes for the service."""
@@ -100,6 +111,13 @@ class UploadService:
                 "indexer": {
                     "healthy": indexer_healthy,
                     "tracking_files": len(self.indexer._known_files),
+                },
+                "detection_scanner": {
+                    "healthy": self.detection_scanner.is_healthy(),
+                    "enabled": self.detection_upload_enabled,
+                    "scan_interval": self.detection_upload_interval,
+                    "uploaded_count": len(self.detection_scanner._uploaded),
+                    "detections_dir": str(self.detection_scanner.detections_dir),
                 },
             },
         }
@@ -138,6 +156,14 @@ class UploadService:
             "# HELP somba_upload_indexed_segments_total Total number of indexed segments",
             "# TYPE somba_upload_indexed_segments_total gauge",
             f"somba_upload_indexed_segments_total {indexer_stats['total_segments']}",
+            "",
+            "# HELP somba_upload_detection_frames_uploaded_total Total number of detection frames uploaded",
+            "# TYPE somba_upload_detection_frames_uploaded_total gauge",
+            f"somba_upload_detection_frames_uploaded_total {len(self.detection_scanner._uploaded)}",
+            "",
+            "# HELP somba_upload_detection_scanner_enabled Detection scanner enabled status (1=enabled, 0=disabled)",
+            "# TYPE somba_upload_detection_scanner_enabled gauge",
+            f"somba_upload_detection_scanner_enabled {1 if self.detection_upload_enabled else 0}",
             "",
             "# HELP somba_upload_healthy Upload system health status (1=healthy, 0=unhealthy)",
             "# TYPE somba_upload_healthy gauge",
@@ -227,6 +253,16 @@ class UploadService:
             name="inference-subscriber"
         )
 
+        # Start detection upload loop if enabled
+        if self.detection_upload_enabled:
+            self._detection_upload_task = asyncio.create_task(
+                self._detection_upload_loop(),
+                name="detection-upload-loop"
+            )
+            LOG.info("Detection upload loop started (enabled=true, interval=%ds)", self.detection_upload_interval)
+        else:
+            LOG.info("Detection upload loop disabled (SOMBA_UPLOAD_DETECTIONS_ENABLED=false)")
+
         # Start HTTP server
         runner = web.AppRunner(self.app)
         await runner.setup()
@@ -237,16 +273,21 @@ class UploadService:
 
         # Keep running until interrupted
         try:
-            await asyncio.gather(
+            tasks = [
                 self._upload_consumer_task,
                 self._inference_consumer_task,
-                return_exceptions=True
-            )
+            ]
+
+            if self._detection_upload_task:
+                tasks.append(self._detection_upload_task)
+
+            await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:
             LOG.info("Upload service shutting down")
         finally:
             # Cancel consumer tasks
-            for task in [self._upload_consumer_task, self._inference_consumer_task]:
+            all_tasks = [self._upload_consumer_task, self._inference_consumer_task, self._detection_upload_task]
+            for task in all_tasks:
                 if task and not task.done():
                     task.cancel()
                     try:
@@ -263,15 +304,18 @@ class UploadService:
 
         try:
             # Connect to RabbitMQ
-            connection = await aio_pika.connect_robust(
+            connect_kwargs = dict(
                 host=self.config.amqp.host,
                 port=self.config.amqp.port,
                 login=self.config.amqp.username,
                 password=self.config.amqp.password,
                 virtualhost=self.config.amqp.vhost,
-                tls=self.config.amqp.tls,
-                timeout=30
+                timeout=30,
             )
+            if self.config.amqp.tls:
+                connect_kwargs["ssl"] = True
+
+            connection = await aio_pika.connect_robust(**connect_kwargs)
 
             async with connection:
                 channel = await connection.channel()
@@ -369,18 +413,171 @@ class UploadService:
                 LOG.error("Error in AMQP subscription: %s", exc)
                 await asyncio.sleep(5)  # Brief delay before retry
 
+    async def _detection_upload_loop(self) -> None:
+        """
+        Upload detection frames every 5 seconds using the detection scanner.
+
+        This method scans for new detection frames, uploads them using the worker,
+        and publishes AMQP events to somba.detections exchange on successful uploads.
+        The loop runs continuously until the service is stopped.
+        """
+        LOG.info("Starting detection upload loop (interval=%ds)", self.detection_upload_interval)
+
+        while not self.producer._stop_event.is_set():
+            try:
+                # Scan for new detection frames
+                new_frames = self.detection_scanner.scan()
+
+                if not new_frames:
+                    await asyncio.sleep(self.detection_upload_interval)
+                    continue
+
+                LOG.info("Found %d new detection frames to upload", len(new_frames))
+
+                # Upload each frame and publish events
+                for frame_path in new_frames:
+                    try:
+                        # Check if JSON metadata exists
+                        json_path = frame_path.with_suffix('.json')
+                        if not json_path.exists():
+                            LOG.warning("JSON metadata missing for frame: %s", frame_path)
+                            continue
+
+                        # Upload frame using worker
+                        success = await self.worker._upload_detection_frame(frame_path, json_path)
+
+                        if success:
+                            # Mark as uploaded to prevent re-upload
+                            self.detection_scanner.mark_uploaded(frame_path)
+
+                            # Publish AMQP event
+                            await self._emit_detection_upload_event(frame_path, json_path)
+
+                            LOG.debug("Detection frame uploaded and event published: %s", frame_path.name)
+                        else:
+                            LOG.warning("Failed to upload detection frame: %s", frame_path.name)
+
+                    except Exception as exc:
+                        LOG.exception("Error processing detection frame %s: %s", frame_path, exc)
+                        # Continue with next frame even if one fails
+
+                # Wait for next scan
+                await asyncio.sleep(self.detection_upload_interval)
+
+            except asyncio.CancelledError:
+                LOG.info("Detection upload loop cancelled")
+                break
+            except Exception as exc:
+                LOG.exception("Error in detection upload loop: %s", exc)
+                # Brief delay before retrying to avoid tight error loops
+                await asyncio.sleep(min(self.detection_upload_interval, 5))
+
+        LOG.info("Detection upload loop stopped")
+
+    async def _emit_detection_upload_event(self, jpg_path: Path, json_path: Path) -> None:
+        """
+        Publish detection frame upload event to somba.detections exchange.
+
+        Args:
+            jpg_path: Path to uploaded JPEG frame file
+            json_path: Path to uploaded JSON metadata file
+        """
+        try:
+            # Read metadata JSON to extract information
+            with open(json_path) as f:
+                metadata = json.load(f)
+
+            # Extract required fields from metadata
+            event_id = metadata.get("event_id")
+            camera_uuid = metadata.get("camera_uuid")
+            detection_ts_utc = metadata.get("ts_utc")
+            detections = metadata.get("detections", [])
+
+            if not all([event_id, camera_uuid, detection_ts_utc]):
+                LOG.error("Missing required fields in detection metadata: %s", json_path)
+                return
+
+            # Extract camera_uuid and generate S3 keys
+            try:
+                # Split from right, assuming timestamp and random are last 2 parts
+                # This handles camera_uuid containing underscores (e.g., "cam_front_left")
+                parts = event_id.rsplit('_', 2)
+                if len(parts) != 3:
+                    raise ValueError(f"Invalid event_id format: {event_id}")
+
+                camera_uuid_from_event = parts[0]
+                if camera_uuid_from_event != camera_uuid:
+                    LOG.warning("Camera UUID mismatch: event_id=%s, metadata=%s", camera_uuid_from_event, camera_uuid)
+
+                # Generate S3 keys
+                jpg_s3_key = self.worker._generate_detection_s3_key(camera_uuid, event_id)
+                json_s3_key = jpg_s3_key.replace('.jpg', '.json')
+
+            except ValueError as exc:
+                LOG.error("Failed to generate S3 keys for event %s: %s", event_id, exc)
+                return
+
+            # Build event payload
+            payload = {
+                "schema_version": "v1",
+                "ts_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "event_type": "detection.frame.uploaded",
+                "event_id": event_id,
+                "camera_uuid": camera_uuid,
+                "edge_id": self.config.edge_id,
+                "s3_frame_path": f"{self.worker.upload_dest}/{jpg_s3_key}",
+                "s3_metadata_path": f"{self.worker.upload_dest}/{json_s3_key}",
+                "frame_size_bytes": jpg_path.stat().st_size,
+                "detection_ts_utc": detection_ts_utc,
+                "detection_count": len(detections)
+            }
+
+            # Generate routing key
+            routing_key = f"detection.frame.uploaded.{self.config.edge_id}.{camera_uuid}"
+
+            # Publish to somba.detections exchange
+            await self.worker.publisher.publish_detection_event(routing_key, payload, camera_uuid)
+
+            LOG.debug(
+                "Published detection upload event: routing_key=%s, event_id=%s, frame_size=%d bytes",
+                routing_key,
+                event_id,
+                payload["frame_size_bytes"]
+            )
+
+        except json.JSONDecodeError as exc:
+            LOG.error("Failed to parse detection metadata JSON %s: %s", json_path, exc)
+        except Exception as exc:
+            LOG.exception("Failed to emit detection upload event for %s: %s", jpg_path, exc)
+
     def is_healthy(self) -> bool:
         """Check if the upload service is healthy."""
-        return (
+        base_healthy = (
             not self.producer._stop_event.is_set()
             and self.worker.is_healthy()
             and self.indexer.is_healthy()
         )
 
+        # Check detection scanner health if detection uploads are enabled
+        if self.detection_upload_enabled:
+            return base_healthy and self.detection_scanner.is_healthy()
+
+        return base_healthy
+
     async def stop(self) -> None:
         """Stop the upload service."""
         LOG.info("Stopping upload service")
         self.producer._stop_event.set()
+
+        # Stop detection upload loop if running
+        if self._detection_upload_task and not self._detection_upload_task.done():
+            LOG.info("Stopping detection upload loop")
+            self._detection_upload_task.cancel()
+            try:
+                await self._detection_upload_task
+            except asyncio.CancelledError:
+                LOG.debug("Detection upload loop cancelled")
+
         await self.producer.stop()
         await self.worker.stop()
 

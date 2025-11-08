@@ -11,6 +11,7 @@ from aio_pika.exceptions import DeliveryError
 
 from ..core import EdgeConfig
 from .contracts import (
+    DETECTIONS_EXCHANGE,
     INFERENCE_EXCHANGE,
     SCHEMA_VERSION,
     STATUS_EXCHANGE,
@@ -37,6 +38,7 @@ class AmqpPublisher:
         self._status_exchange: Optional[AbstractExchange] = None
         self._inference_exchange: Optional[AbstractExchange] = None
         self._video_exchange: Optional[AbstractExchange] = None
+        self._detections_exchange: Optional[AbstractExchange] = None
 
     @property
     def is_connected(self) -> bool:
@@ -63,14 +65,17 @@ class AmqpPublisher:
         )
 
         try:
-            self._connection = await aio_pika.connect_robust(
+            connect_kwargs = dict(
                 host=self._config.amqp.host,
                 port=self._config.amqp.port,
                 login=self._config.amqp.username,
                 password=self._config.amqp.password,
                 virtualhost=self._config.amqp.vhost,
-                ssl=self._config.amqp.tls,
             )
+            if self._config.amqp.tls:
+                connect_kwargs["ssl"] = True
+
+            self._connection = await aio_pika.connect_robust(**connect_kwargs)
             self._channel = await self._connection.channel()
             await self._channel.set_qos(prefetch_count=100)
             self._status_exchange = await self._channel.declare_exchange(
@@ -88,6 +93,11 @@ class AmqpPublisher:
                 ExchangeType.TOPIC,
                 durable=True,
             )
+            self._detections_exchange = await self._channel.declare_exchange(
+                DETECTIONS_EXCHANGE,
+                ExchangeType.TOPIC,
+                durable=True,
+            )
         except Exception as exc:  # pragma: no cover - connection failures are environment
             raise PublishError(f"Failed to connect to RabbitMQ: {exc}") from exc
 
@@ -101,6 +111,7 @@ class AmqpPublisher:
         self._status_exchange = None
         self._inference_exchange = None
         self._video_exchange = None
+        self._detections_exchange = None
 
     async def publish_status(self, routing_key: str, body: Dict[str, Any]) -> None:
         headers = {
@@ -128,6 +139,17 @@ class AmqpPublisher:
             "camera_uuid": camera_uuid,
         }
         await self._publish(self._video_exchange, routing_key, body, headers)
+
+    async def publish_detection_event(
+        self, routing_key: str, body: Dict[str, Any], camera_uuid: str
+    ) -> None:
+        headers = {
+            "schema_version": SCHEMA_VERSION,
+            "edge_id": self._config.edge_id,
+            "camera_uuid": camera_uuid,
+            "event_type": "detection.frame.uploaded",
+        }
+        await self._publish(self._detections_exchange, routing_key, body, headers)
 
     async def _publish(
         self,
