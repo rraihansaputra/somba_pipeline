@@ -44,7 +44,6 @@ services:
       - "8554:8554"
     volumes:
       - go2rtc-config:/config:ro
-      - somba-recordings:/var/lib/somba-edge/recordings
       - ../test_video.mp4:/var/lib/somba-edge/test_video.mp4:ro
     command: ["go2rtc", "-config", "/config/go2rtc.yaml"]
     networks:
@@ -54,28 +53,12 @@ services:
     depends_on:
       go2rtc-init:
         condition: service_completed_successfully
-      recordings-init:
-        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:1984/api"]
       interval: 30s
       timeout: 5s
       retries: 3
 
-  recordings-init:
-    image: alpine:latest
-    command: >
-      sh -c "
-        echo 'Initializing recordings directory structure...';
-        mkdir -p /var/lib/somba-edge/recordings;
-        chmod 755 /var/lib/somba-edge/recordings;
-        echo 'Recordings directory ready';
-      "
-    volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
-    networks:
-      - somba-edge
-    restart: on-failure
 
   rabbitmq:
     image: rabbitmq:3.13-management
@@ -281,32 +264,6 @@ services:
       - somba-edge
     restart: unless-stopped
 
-  somba_recorder:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    command: ["python", "-m", "somba_pipeline.recorder_service"]
-    user: "0:0"
-    env_file:
-      - .env.edge
-    environment:
-      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
-      SOMBA_RECORD_SEGMENT_S: "${SOMBA_RECORD_SEGMENT_S:-60}"
-      SOMBA_RECORD_RETENTION_H: "${SOMBA_RECORD_RETENTION_H:-72}"
-      SOMBA_RECORD_RETENTION_SIZE_GB: "${SOMBA_RECORD_RETENTION_SIZE_GB:-20}"
-      SOMBA_RECORD_GC_INTERVAL_S: "${SOMBA_RECORD_GC_INTERVAL_S:-3600}"
-      SOMBA_LOG_LEVEL: "${SOMBA_LOG_LEVEL:-INFO}"
-      SOMBA_RECORDER_METRICS_PORT: "${SOMBA_RECORDER_METRICS_PORT:-9109}"
-    volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
-    ports:
-      - "${SOMBA_RECORDER_METRICS_PORT:-9109}:${SOMBA_RECORDER_METRICS_PORT:-9109}"
-    depends_on:
-      go2rtc:
-        condition: service_healthy
-    networks:
-      - somba-edge
-    restart: unless-stopped
 
   somba_retention:
     build:
@@ -317,7 +274,7 @@ services:
     env_file:
       - .env.edge
     environment:
-      SOMBA_RETENTION_SCAN_ROOT: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
+      SOMBA_RETENTION_SCAN_ROOT: "${SOMBA_DETECTIONS_DIR:-/var/lib/somba-edge/detections}"
       SOMBA_RETENTION_MAX_AGE_H: "${SOMBA_RETENTION_MAX_AGE_H:-72}"
       SOMBA_RETENTION_MAX_SIZE_GB: "${SOMBA_RETENTION_MAX_SIZE_GB:-0}"
       SOMBA_RETENTION_MAX_SIZE_PERCENT: "${SOMBA_RETENTION_MAX_SIZE_PERCENT:-80}"
@@ -326,40 +283,13 @@ services:
       SOMBA_RETENTION_RED_THRESHOLD_PERCENT: "${SOMBA_RETENTION_RED_THRESHOLD_PERCENT:-85}"
       SOMBA_RETENTION_METRICS_PORT: "${SOMBA_RETENTION_METRICS_PORT:-9112}"
     volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-detections:/var/lib/somba-edge/detections
     ports:
       - "${SOMBA_RETENTION_METRICS_PORT:-9112}:${SOMBA_RETENTION_METRICS_PORT:-9112}"
-    depends_on:
-      somba_recorder:
-        condition: service_started
     networks:
       - somba-edge
     restart: unless-stopped
 
-  somba_indexer:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    command: ["python", "-m", "somba_pipeline.segment_indexer_service"]
-    user: "0:0"
-    env_file:
-      - .env.edge
-    environment:
-      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR:-/var/lib/somba-edge/recordings}"
-      SOMBA_INDEX_DB: "${SOMBA_INDEX_DB:-/var/lib/somba-edge/segment_index.db}"
-      SOMBA_LOG_LEVEL: "${SOMBA_LOG_LEVEL:-INFO}"
-      SOMBA_INDEXER_METRICS_PORT: "${SOMBA_INDEXER_METRICS_PORT:-9110}"
-    volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
-      - somba-indexer:/var/lib/somba-edge
-    ports:
-      - "${SOMBA_INDEXER_METRICS_PORT:-9110}:${SOMBA_INDEXER_METRICS_PORT:-9110}"
-    depends_on:
-      somba_recorder:
-        condition: service_started
-    networks:
-      - somba-edge
-    restart: unless-stopped
 
   somba_upload:
     build:
@@ -384,16 +314,16 @@ services:
       SOMBA_UPLOAD_RETRY_BACKOFF_S: "${SOMBA_UPLOAD_RETRY_BACKOFF_S:-5}"
       RCLONE_CONFIG: "${SOMBA_RCLONE_CONFIG_PATH:-/etc/rclone/rclone.conf}"
       SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
+      SOMBA_DETECTIONS_DIR: "${SOMBA_DETECTIONS_DIR:-/var/lib/somba-edge/detections}"
+      SOMBA_UPLOAD_DETECTIONS_ENABLED: "${SOMBA_UPLOAD_DETECTIONS_ENABLED:-true}"
+      SOMBA_UPLOAD_DETECTIONS_BATCH_INTERVAL_S: "${SOMBA_UPLOAD_DETECTIONS_BATCH_INTERVAL_S:-5}"
     volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
-      - somba-indexer:/var/lib/somba-edge
+      - somba-detections:/var/lib/somba-edge/detections
       - ${SOMBA_RCLONE_CONFIG:-./secrets/rclone.conf}:/etc/rclone/rclone.conf:ro
       - "${SOMBA_CAMERAS_FILE:-./cameras.remote.demo.yaml}:/etc/somba/cameras.yaml:ro"
     ports:
       - "${SOMBA_UPLOAD_METRICS_PORT:-9111}:${SOMBA_UPLOAD_METRICS_PORT:-9111}"
     depends_on:
-      somba_indexer:
-        condition: service_started
       rabbitmq-init:
         condition: service_completed_successfully
       minio-init:
@@ -424,9 +354,13 @@ services:
       SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT:-5672}"
       SOMBA_CAMERAS_FILE: "/etc/somba/cameras.yaml"
       SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT:-1984}"
+      SOMBA_DETECTIONS_DIR: "${SOMBA_DETECTIONS_DIR:-/var/lib/somba-edge/detections}"
+      SOMBA_DETECTIONS_ENABLED: "${SOMBA_DETECTIONS_ENABLED:-true}"
+      SOMBA_DETECTIONS_JPEG_QUALITY: "${SOMBA_DETECTIONS_JPEG_QUALITY:-85}"
     volumes:
       - "${SOMBA_CAMERAS_FILE:-./cameras.remote.demo.yaml}:/etc/somba/cameras.yaml:ro"
       - somba-state:/var/lib/somba
+      - somba-detections:/var/lib/somba-edge/detections
     depends_on:
       rabbitmq-init:
         condition: service_completed_successfully
@@ -470,8 +404,7 @@ volumes:
   somba-state:
   edge-gateway-state:
   go2rtc-config:
-  somba-recordings:
-  somba-indexer:
+  somba-detections:
 
 networks:
   somba-edge:

@@ -55,7 +55,7 @@ services:
       # --- shovel toggles & dest ---
       SOMBA_SHOVEL_ENABLE_STATUS: "true"
       SOMBA_SHOVEL_ENABLE_INFERENCE: "true"
-      SOMBA_SHOVEL_ENABLE_RECORDINGS: "true"   # new (replaces SOMBA_SHOVEL_ENABLE_VIDEO)
+      SOMBA_SHOVEL_ENABLE_RECORDINGS: "false"   # new (replaces SOMBA_SHOVEL_ENABLE_VIDEO)
       SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI}"      # e.g. amqp://cp_somba:pass@100.67.118.41:5672/somba_v1
       SOMBA_SHOVEL_RECONNECT_MS: "${SOMBA_SHOVEL_RECONNECT_MS:-5000}"
 
@@ -71,78 +71,27 @@ services:
     networks: [somba-edge]
     restart: on-failure
 
-  somba_recorder:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    command: ["python", "-m", "somba_pipeline.recorder_service"]
-    user: "0:0"
-    environment:
-      SOMBA_RECORD_TIMEZONE: "${SOMBA_RECORD_TIMEZONE}"
-      SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT}"
-      SOMBA_G2RTC_HOST: "${SOMBA_G2RTC_HOST}"
-      SOMBA_AMQP_HOST: "${SOMBA_AMQP_HOST}"
-      SOMBA_AMQP_PORT: "${SOMBA_AMQP_PORT}"
-      SOMBA_AMQP_VHOST: "${SOMBA_AMQP_VHOST}"
-      SOMBA_AMQP_USERNAME: "${SOMBA_AMQP_USERNAME}"
-      SOMBA_AMQP_PASSWORD: "${SOMBA_AMQP_PASSWORD}"
-      SOMBA_AMQP_TLS: "${SOMBA_AMQP_TLS}"
-      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
-      SOMBA_RECORD_SEGMENT_S: "${SOMBA_RECORD_SEGMENT_S}"
-      SOMBA_RECORD_RETENTION_H: "${SOMBA_RECORD_RETENTION_H}"
-      SOMBA_RECORD_RETENTION_SIZE_GB: "${SOMBA_RECORD_RETENTION_SIZE_GB}"
-      SOMBA_RECORD_GC_INTERVAL_S: "${SOMBA_RECORD_GC_INTERVAL_S}"
-      SOMBA_CAMERAS_FILE: "${SOMBA_CAMERAS_FILE}"
-      SOMBA_RECORDER_METRICS_PORT: "${SOMBA_RECORDER_METRICS_PORT}"
-      SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI}"
-      SOMBA_ROBOFLOW_API_KEY: "${SOMBA_ROBOFLOW_API_KEY}"
-      SOMBA_ROBOFLOW_WORKSPACE: "${SOMBA_ROBOFLOW_WORKSPACE}"
-      SOMBA_ROBOFLOW_WORKFLOW_ID: "${SOMBA_ROBOFLOW_WORKFLOW_ID}"
-    volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
-      - ../cameras.yaml:/app/somba_pipeline/cameras.yaml
-    ports:
-      - "${SOMBA_RECORDER_METRICS_PORT}:${SOMBA_RECORDER_METRICS_PORT}"
-    networks: [somba-edge]
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    restart: unless-stopped
-
-  somba_indexer:
-    build:
-      context: ..
-    command: ["python", "-m", "somba_pipeline.segment_indexer_service"]
-    user: "0:0"
-    environment:
-      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
-      SOMBA_INDEXER_METRICS_PORT: "${SOMBA_INDEXER_METRICS_PORT}"
-    volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
-      - somba-indexer:/var/lib/somba-edge
-    ports:
-      - "${SOMBA_INDEXER_METRICS_PORT}:${SOMBA_INDEXER_METRICS_PORT}"
-    depends_on:
-      - somba_recorder
-    networks: [somba-edge]
-    restart: unless-stopped
-
   somba_retention:
     build:
       context: ..
+      dockerfile: Dockerfile
     command: ["python", "-m", "somba_pipeline.retention_service"]
     user: "0:0"
+    env_file:
+      - .env.edge
     environment:
-      SOMBA_RECORD_DIR: "${SOMBA_RECORD_DIR}"
-      SOMBA_RECORD_RETENTION_H: "${SOMBA_RECORD_RETENTION_H}"
-      SOMBA_RECORD_RETENTION_SIZE_GB: "${SOMBA_RECORD_RETENTION_SIZE_GB}"
-      SOMBA_RECORD_GC_INTERVAL_S: "${SOMBA_RECORD_GC_INTERVAL_S}"
-      SOMBA_RETENTION_METRICS_PORT: "${SOMBA_RETENTION_METRICS_PORT}"
+      SOMBA_RETENTION_SCAN_ROOT: "${SOMBA_DETECTIONS_DIR:-/var/lib/somba-edge/detections}"
+      SOMBA_RETENTION_MAX_AGE_H: "${SOMBA_RETENTION_MAX_AGE_H:-72}"
+      SOMBA_RETENTION_MAX_SIZE_GB: "${SOMBA_RETENTION_MAX_SIZE_GB:-0}"
+      SOMBA_RETENTION_MAX_SIZE_PERCENT: "${SOMBA_RETENTION_MAX_SIZE_PERCENT:-80}"
+      SOMBA_RETENTION_RUN_INTERVAL_S: "${SOMBA_RETENTION_RUN_INTERVAL_S:-60}"
+      SOMBA_RETENTION_FINALIZATION_GRACE_S: "${SOMBA_RETENTION_FINALIZATION_GRACE_S:-30}"
+      SOMBA_RETENTION_RED_THRESHOLD_PERCENT: "${SOMBA_RETENTION_RED_THRESHOLD_PERCENT:-85}"
+      SOMBA_RETENTION_METRICS_PORT: "${SOMBA_RETENTION_METRICS_PORT:-9112}"
     volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-detections:/var/lib/somba-edge/detections
     ports:
-      - "${SOMBA_RETENTION_METRICS_PORT}:${SOMBA_RETENTION_METRICS_PORT}"
-    depends_on:
-      - somba_recorder
+      - "${SOMBA_RETENTION_METRICS_PORT:-9112}:${SOMBA_RETENTION_METRICS_PORT:-9112}"
     networks: [somba-edge]
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -184,8 +133,11 @@ services:
       # GO2RTC is outside of this network, so need to use host.docker.internal:host-gateway
       SOMBA_G2RTC_API_PORT: "${SOMBA_G2RTC_API_PORT}"
       SOMBA_G2RTC_HOST: "${SOMBA_G2RTC_HOST}"
+      SOMBA_DETECTIONS_DIR: "${SOMBA_DETECTIONS_DIR:-/var/lib/somba-edge/detections}"
+      SOMBA_UPLOAD_DETECTIONS_ENABLED: "${SOMBA_UPLOAD_DETECTIONS_ENABLED:-true}"
+      SOMBA_UPLOAD_DETECTIONS_BATCH_INTERVAL_S: "${SOMBA_UPLOAD_DETECTIONS_BATCH_INTERVAL_S:-5}"
     volumes:
-      - somba-recordings:/var/lib/somba-edge/recordings
+      - somba-detections:/var/lib/somba-edge/detections
       - somba-indexer:/var/lib/somba-edge
       - ./secrets/rclone.conf:/app/somba_pipeline/deploy/secrets/rclone.conf:ro
       - ../cameras.yaml:/app/somba_pipeline/cameras.yaml:ro
@@ -194,8 +146,6 @@ services:
     depends_on:
       rabbitmq-init:
         condition: service_completed_successfully
-      somba_indexer:
-        condition: service_started
     networks: [somba-edge]
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -221,14 +171,15 @@ services:
       SOMBA_ROBOFLOW_WORKSPACE: "${SOMBA_ROBOFLOW_WORKSPACE}"
       SOMBA_ROBOFLOW_WORKFLOW_ID: "${SOMBA_ROBOFLOW_WORKFLOW_ID}"
       SOMBA_SHOVEL_CP_URI: "${SOMBA_SHOVEL_CP_URI}"
+      SOMBA_DETECTIONS_DIR: "${SOMBA_DETECTIONS_DIR:-/var/lib/somba-edge/detections}"
+      SOMBA_DETECTIONS_ENABLED: "${SOMBA_DETECTIONS_ENABLED:-true}"
+      SOMBA_DETECTIONS_JPEG_QUALITY: "${SOMBA_DETECTIONS_JPEG_QUALITY:-85}"
     volumes:
       - ../cameras.yaml:/app/somba_pipeline/cameras.yaml:ro
       - somba-state:/var/lib/somba
     depends_on:
       rabbitmq-init:
         condition: service_completed_successfully
-      somba_recorder:
-        condition: service_started
     ports:
       - "${SOMBA_METRICS_PORT}:${SOMBA_METRICS_PORT}"
     networks: [somba-edge]
@@ -248,5 +199,4 @@ networks:
 volumes:
   rabbitmq-data:
   somba-state:
-  somba-recordings:
-  somba-indexer:
+  somba-detections:

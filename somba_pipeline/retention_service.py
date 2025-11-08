@@ -1,4 +1,4 @@
-"""Retention sidecar service for managing local recording storage."""
+"""Retention sidecar service for managing local detection frame storage."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ LOG = logging.getLogger("somba.retention_service")
 
 @dataclass
 class FileInfo:
-    """Metadata for a segment file under retention management."""
+    """Metadata for a detection frame file under retention management."""
 
     path: Path
     size: int
@@ -31,7 +31,7 @@ class FileInfo:
 
 
 class RetentionManager:
-    """Applies age/size/percent retention policies on a recording directory."""
+    """Applies age/size/percent retention policies on a detection frames directory."""
 
     def __init__(
         self,
@@ -116,6 +116,7 @@ class RetentionManager:
             deletions = self._plan_deletions(files, now)
             deleted_files, deleted_bytes = await self._delete_files(deletions)
             await self._cleanup_empty_directories()
+            await self._cleanup_orphan_json()
             await self._update_disk_metrics()
 
             duration = time.perf_counter() - start
@@ -143,7 +144,7 @@ class RetentionManager:
             LOG.exception("Retention run failed: %s", exc)
 
     def _discover_files(self) -> Iterable[FileInfo]:
-        for path in self.scan_root.rglob("*.mp4"):
+        for path in self.scan_root.rglob("*.jpg"):
             try:
                 stat = path.stat()
             except FileNotFoundError:
@@ -202,6 +203,20 @@ class RetentionManager:
 
         return candidates
 
+    def _delete_with_metadata(self, jpg_path: Path) -> None:
+        """Delete JPEG and corresponding JSON file atomically."""
+        try:
+            # Delete the JPEG file
+            jpg_path.unlink(missing_ok=True)
+
+            # Delete the corresponding JSON file
+            json_path = jpg_path.with_suffix('.json')
+            json_path.unlink(missing_ok=True)
+
+            LOG.debug("Deleted detection frame %s and metadata %s", jpg_path, json_path)
+        except Exception as exc:
+            LOG.warning("Failed to delete detection frame %s and metadata: %s", jpg_path, exc)
+
     async def _delete_files(self, deletions: List[FileInfo]) -> Tuple[int, int]:
         deleted_files = 0
         deleted_bytes = 0
@@ -209,11 +224,24 @@ class RetentionManager:
         for info in deletions:
             try:
                 if info.path.exists():
-                    size = info.path.stat().st_size
-                    info.path.unlink()
+                    # Get JPEG size
+                    jpg_size = info.path.stat().st_size
+
+                    # Get JSON size if it exists
+                    json_path = info.path.with_suffix('.json')
+                    json_size = 0
+                    if json_path.exists():
+                        json_size = json_path.stat().st_size
+
+                    # Delete both files
+                    self._delete_with_metadata(info.path)
+
+                    # Count both in metrics
                     deleted_files += 1
-                    deleted_bytes += size
-                    LOG.debug("Deleted recording segment %s (%.1fMB)", info.path, size / (1024 * 1024))
+                    deleted_bytes += (jpg_size + json_size)
+
+                    LOG.debug("Deleted detection frame %s (%.1fMB)",
+                             info.path, (jpg_size + json_size) / (1024 * 1024))
             except Exception as exc:  # pylint: disable=broad-except
                 LOG.warning("Failed to delete %s: %s", info.path, exc)
             await asyncio.sleep(0)  # yield control for cooperative deletion
@@ -228,6 +256,31 @@ class RetentionManager:
                 Path(root).rmdir()
             except OSError:
                 continue
+
+    async def _cleanup_orphan_json(self) -> None:
+        """Remove JSON files without corresponding JPEG files."""
+        orphan_count = 0
+
+        try:
+            # Find all JSON files in the scan directory
+            for json_path in self.scan_root.rglob("*.json"):
+                # Check if corresponding JPEG exists
+                jpg_path = json_path.with_suffix('.jpg')
+
+                if not jpg_path.exists():
+                    # This is an orphan JSON file, delete it
+                    try:
+                        json_path.unlink(missing_ok=True)
+                        orphan_count += 1
+                        LOG.debug("Deleted orphaned JSON metadata file %s", json_path)
+                    except Exception as exc:
+                        LOG.warning("Failed to delete orphaned JSON %s: %s", json_path, exc)
+
+            if orphan_count > 0:
+                LOG.info("Cleaned up %d orphaned JSON metadata files", orphan_count)
+
+        except Exception as exc:
+            LOG.warning("Failed to cleanup orphaned JSON files: %s", exc)
 
     async def _update_disk_metrics(self) -> None:
         try:
@@ -378,7 +431,7 @@ class RetentionService:
 async def main() -> int:
     """CLI entry-point."""
     # Support both cctv-9 required env vars and existing ones for backward compatibility
-    scan_root = Path(os.getenv("SOMBA_RETENTION_SCAN_ROOT", "/var/lib/somba-edge/recordings"))
+    scan_root = Path(os.getenv("SOMBA_RETENTION_SCAN_ROOT", "/var/lib/somba-edge/detections"))
 
     # cctv-9 required environment variables (take precedence)
     max_age_hours = int(os.getenv("SOMBA_RECORD_RETENTION_H") or os.getenv("SOMBA_RETENTION_MAX_AGE_H", "72"))
