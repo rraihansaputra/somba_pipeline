@@ -1,6 +1,14 @@
 version: "3.9"
 
 services:
+  # Base image builder - builds once, used by all SOMBA services
+  somba_base:
+    image: somba-pipeline:edge
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    profiles: ["build-only"]
+
   go2rtc-init:
     build:
       context: ..
@@ -266,9 +274,7 @@ services:
 
 
   somba_retention:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    image: somba-pipeline:edge
     command: ["python", "-m", "somba_pipeline.retention_service"]
     user: "0:0"
     env_file:
@@ -286,15 +292,22 @@ services:
       - somba-detections:/var/lib/somba-edge/detections
     ports:
       - "${SOMBA_RETENTION_METRICS_PORT:-9112}:${SOMBA_RETENTION_METRICS_PORT:-9112}"
+    depends_on:
+      somba_base:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${SOMBA_RETENTION_METRICS_PORT:-9112}/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
     networks:
       - somba-edge
     restart: unless-stopped
 
 
   somba_upload:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    image: somba-pipeline:edge
     command: ["python", "-m", "somba_pipeline.upload_service"]
     user: "0:0"
     env_file:
@@ -324,6 +337,8 @@ services:
     ports:
       - "${SOMBA_UPLOAD_METRICS_PORT:-9111}:${SOMBA_UPLOAD_METRICS_PORT:-9111}"
     depends_on:
+      somba_base:
+        condition: service_started
       rabbitmq-init:
         condition: service_completed_successfully
       minio-init:
@@ -342,9 +357,7 @@ services:
     restart: unless-stopped
 
   somba_worker:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    image: somba-pipeline:edge
     command: ["python", "-m", "somba_pipeline.worker"]
     user: "0:0"
     env_file:
@@ -362,10 +375,18 @@ services:
       - somba-state:/var/lib/somba
       - somba-detections:/var/lib/somba-edge/detections
     depends_on:
+      somba_base:
+        condition: service_started
       rabbitmq-init:
         condition: service_completed_successfully
       go2rtc:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9108/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
     ports:
       - "${SOMBA_METRICS_PORT:-9108}:${SOMBA_METRICS_PORT:-9108}"
     networks:

@@ -57,9 +57,5 @@ ENV WORKER_CONFIG=/app/config.json
 ENV OPENVINO_DEVICE_TYPE=GPU
 ENV OV_LOG_LEVEL=WARNING
 
-# Health check (same as your original)
-HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-  CMD curl -f http://localhost:9108/healthz || exit 1
-
 # Entrypoint
 CMD ["python", "-m", "somba_pipeline.worker"]
